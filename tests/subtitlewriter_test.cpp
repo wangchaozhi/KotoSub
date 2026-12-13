@@ -30,7 +30,12 @@ int main()
 
     // 外观：顶部对齐（8）、字号按倍数
     const QString topAss = toAss({a}, Layout::Bilingual, Appearance{true, 1.5});
-    check("ass top alignment and scaled size", topAss.contains(QStringLiteral("Style: Default,PingFang SC,96,"))
+#ifdef Q_OS_WIN
+    const QString expectedStyle = QStringLiteral("Style: Default,Microsoft YaHei,96,");
+#else
+    const QString expectedStyle = QStringLiteral("Style: Default,PingFang SC,96,");
+#endif
+    check("ass top alignment and scaled size", topAss.contains(expectedStyle)
                                                    && topAss.contains(QStringLiteral(",1,3,1,8,60,60,50,1"))
                                                    && topAss.contains(QStringLiteral("{\\fs66}")));
 
