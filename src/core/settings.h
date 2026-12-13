@@ -43,6 +43,8 @@ void setReasoningEffort(const QString& id, const QString& effort);
 
 QString asrModel();
 void setAsrModel(const QString& id);
+bool vadEnabled(); // 开启 Silero VAD（默认开）：过滤静音与 BGM，减少幻觉与复读
+void setVadEnabled(bool on);
 
 SubtitleWriter::Format outputFormat();
 void setOutputFormat(SubtitleWriter::Format format);

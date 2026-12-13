@@ -20,6 +20,8 @@ public:
     // BeamSearchFallback = 束搜索 + 温度回退（OpenAI Whisper 的默认做法）
     enum class Decoding { Greedy, GreedyNoFallback, BeamSearch, BeamSearchFallback };
     void setDecoding(Decoding d) { m_decoding = d; }
+    // 开启 whisper.cpp 原生 Silero VAD（空字符串表示关闭）
+    void setVadModel(const QString& path) { m_vadModelPath = path; }
 
     Transcriber() = default;
     ~Transcriber();
@@ -43,6 +45,7 @@ private:
     whisper_context* m_ctx = nullptr;
     Decoding m_decoding = Decoding::Greedy;
     QString m_modelPath;
+    QString m_vadModelPath;
 };
 
 // whisper 的 token 是字节级的，一个日文字符可能被拆在两个 token 里。

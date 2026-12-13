@@ -149,6 +149,14 @@ QList<Segment> Transcriber::transcribe(const std::vector<float>& pcm,
     wp.print_timestamps = false;
     wp.print_special = false;
     wp.n_threads = qBound(1, QThread::idealThreadCount(), 8);
+    // whisper.cpp 原生 Silero VAD：跳过静音和纯 BGM，大幅减少幻觉与复读；token 时间戳由 whisper_full_get_token_t0/t1 自动映射回原时间轴
+    QByteArray vadPathBytes;
+    if (!m_vadModelPath.isEmpty() && QFileInfo::exists(m_vadModelPath)) {
+        vadPathBytes = QFile::encodeName(m_vadModelPath);
+        wp.vad = true;
+        wp.vad_model_path = vadPathBytes.constData();
+        wp.vad_params = whisper_vad_default_params();
+    }
 
     QList<Segment> out;
     Callbacks cb{&progress, &onSegments, cancel, &out, timeOffset};

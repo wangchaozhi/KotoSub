@@ -1,14 +1,21 @@
 #include "modelmanager.h"
 
 #include <QDir>
+#include <QEventLoop>
 #include <QFileInfo>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
+#include <QSaveFile>
 #include <QStandardPaths>
+#include <QTimer>
+#include <memory>
 
 namespace {
 
 const QString kWhisperBase = QStringLiteral("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/");
+const QString kKotobaBase = QStringLiteral("https://huggingface.co/kotoba-tech/kotoba-whisper-v2.0-ggml/resolve/main/");
+const QString kVadFileName = QStringLiteral("ggml-silero-v6.2.0.bin");
+const QString kVadUrl = QStringLiteral("https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin");
 
 } // namespace
 
@@ -21,9 +28,18 @@ ModelManager::ModelManager(QObject* parent)
 const QList<ModelInfo>& ModelManager::models()
 {
     static const QList<ModelInfo> list = {
-        {QStringLiteral("large-v3-turbo"), tr("高精度（large-v3-turbo，推荐）"), QStringLiteral("ggml-large-v3-turbo.bin"), 1624555275},
-        {QStringLiteral("medium"), tr("均衡（medium）"), QStringLiteral("ggml-medium.bin"), 1533763059},
-        {QStringLiteral("small"), tr("快速（small）"), QStringLiteral("ggml-small.bin"), 487601967},
+        {QStringLiteral("large-v3-turbo"), tr("高精度（large-v3-turbo，推荐）"),
+         QStringLiteral("ggml-large-v3-turbo.bin"), kWhisperBase + QStringLiteral("ggml-large-v3-turbo.bin"), 1624555275},
+        {QStringLiteral("large-v3-turbo-q8_0"), tr("高精度轻量（large-v3-turbo Q8，体积减半）"),
+         QStringLiteral("ggml-large-v3-turbo-q8_0.bin"), kWhisperBase + QStringLiteral("ggml-large-v3-turbo-q8_0.bin"), 874188075},
+        {QStringLiteral("kotoba-v2.0"), tr("日语专精（kotoba-whisper-v2.0，纯日语推荐）"),
+         QStringLiteral("ggml-kotoba-whisper-v2.0.bin"), kKotobaBase + QStringLiteral("ggml-kotoba-whisper-v2.0.bin"), 1519521155},
+        {QStringLiteral("kotoba-v2.0-q5_0"), tr("日语专精轻量（kotoba-whisper-v2.0 Q5）"),
+         QStringLiteral("ggml-kotoba-whisper-v2.0-q5_0.bin"), kKotobaBase + QStringLiteral("ggml-kotoba-whisper-v2.0-q5_0.bin"), 537819875},
+        {QStringLiteral("medium"), tr("均衡（medium）"),
+         QStringLiteral("ggml-medium.bin"), kWhisperBase + QStringLiteral("ggml-medium.bin"), 1533763059},
+        {QStringLiteral("small"), tr("快速（small）"),
+         QStringLiteral("ggml-small.bin"), kWhisperBase + QStringLiteral("ggml-small.bin"), 487601967},
     };
     return list;
 }
@@ -57,6 +73,60 @@ bool ModelManager::isDownloaded(const QString& id)
     return QFileInfo(modelPath(id)).size() > 1024 * 1024;
 }
 
+QString ModelManager::vadModelPath()
+{
+    return modelsDir() + QLatin1Char('/') + kVadFileName;
+}
+
+bool ModelManager::isVadDownloaded()
+{
+    return QFileInfo(vadModelPath()).size() > 100 * 1024;
+}
+
+bool ModelManager::ensureVadModelSync(QString* error, const std::atomic_bool* cancel)
+{
+    if (isVadDownloaded())
+        return true;
+    const QString target = vadModelPath();
+    QDir().mkpath(modelsDir());
+    QNetworkAccessManager nam;
+    QNetworkRequest req{QUrl(kVadUrl)};
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    req.setTransferTimeout(20000);
+    std::unique_ptr<QNetworkReply> reply(nam.get(req));
+    QEventLoop loop;
+    QObject::connect(reply.get(), &QNetworkReply::finished, &loop, &QEventLoop::quit);
+    QTimer poll;
+    QObject::connect(&poll, &QTimer::timeout, &loop, [&] {
+        if (cancel && cancel->load())
+            reply->abort();
+    });
+    poll.start(200);
+    if (!reply->isFinished())
+        loop.exec();
+    if (cancel && cancel->load())
+        return false;
+    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    if (reply->error() != QNetworkReply::NoError || status >= 400) {
+        if (error)
+            *error = reply->errorString();
+        return false;
+    }
+    const QByteArray data = reply->readAll();
+    if (data.size() < 100 * 1024) {
+        if (error)
+            *error = tr("VAD 模型文件不完整");
+        return false;
+    }
+    QSaveFile f(target);
+    if (!f.open(QIODevice::WriteOnly) || f.write(data) != data.size() || !f.commit()) {
+        if (error)
+            *error = f.errorString();
+        return false;
+    }
+    return true;
+}
+
 void ModelManager::download(const QString& id)
 {
     if (isBusy())
@@ -66,7 +136,7 @@ void ModelManager::download(const QString& id)
         emit finished(true, QString());
         return;
     }
-    const QUrl url(kWhisperBase + find(id).fileName);
+    const QUrl url(find(id).url);
     const QString target = modelPath(id);
     QDir().mkpath(modelsDir());
     const QString partPath = target + QStringLiteral(".part");

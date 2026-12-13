@@ -152,6 +152,16 @@ void setAsrModel(const QString& id)
     QSettings().setValue(QStringLiteral("asr/model"), id);
 }
 
+bool vadEnabled()
+{
+    return QSettings().value(QStringLiteral("asr/vad"), true).toBool();
+}
+
+void setVadEnabled(bool on)
+{
+    QSettings().setValue(QStringLiteral("asr/vad"), on);
+}
+
 SubtitleWriter::Format outputFormat()
 {
     return QSettings().value(QStringLiteral("output/format")).toString() == QLatin1String("ass")

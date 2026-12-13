@@ -5,15 +5,17 @@
 #include <QList>
 #include <QObject>
 #include <QPointer>
+#include <atomic>
 
 class QNetworkAccessManager;
 class QNetworkReply;
 
 // whisper.cpp 的 ggml 模型：存放在 AppDataLocation/models，首次使用时下载
 struct ModelInfo {
-    QString id;        // large-v3-turbo / medium / small
+    QString id;        // large-v3-turbo / large-v3-turbo-q8_0 / kotoba-v2.0 / kotoba-v2.0-q5_0 / medium / small
     QString label;     // 界面显示
     QString fileName;  // ggml-large-v3-turbo.bin
+    QString url;       // Hugging Face 直链
     qint64 approxSize; // 字节，用于提示
 };
 
@@ -28,6 +30,10 @@ public:
     static QString modelsDir();
     static QString modelPath(const QString& id);
     static bool isDownloaded(const QString& id);
+    // Silero VAD 模型（仅 ~885 KB，whisper.cpp 原生内置语音活动检测，过滤静音与 BGM 减少复读幻觉）
+    static QString vadModelPath();
+    static bool isVadDownloaded();
+    static bool ensureVadModelSync(QString* error = nullptr, const std::atomic_bool* cancel = nullptr);
     // 下载识别模型。同一时间只下载一个
     void download(const QString& id);
     void cancel();

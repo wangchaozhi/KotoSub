@@ -634,6 +634,7 @@ bool MainWindow::startFile(const QString& path, bool fromQueue)
     PipelineOptions o;
     o.input = path;
     o.modelPath = ModelManager::modelPath(model);
+    o.vad = Settings::vadEnabled();
     o.translator = Settings::translatorConfig();
     o.review = Settings::reviewEnabled();
     // 上次中途退出：接着做（已识别的区间不再识别，已翻译的行不再翻译）

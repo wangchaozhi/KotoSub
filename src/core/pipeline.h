@@ -15,6 +15,7 @@
 struct PipelineOptions {
     QString input;
     QString modelPath;
+    bool vad = true;    // 启用 Silero VAD 过滤静音与 BGM
     bool translate = true;
     bool review = true; // 翻译完成后全片校对：统一专有名词、纠正识别错误
     TranslatorConfig translator;

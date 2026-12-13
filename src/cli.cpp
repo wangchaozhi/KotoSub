@@ -55,8 +55,9 @@ int runCli(int argc, char** argv)
     p.addOption({{QStringLiteral("o"), QStringLiteral("output")}, QStringLiteral("输出文件（默认与视频同目录）"), QStringLiteral("path")});
     p.addOption({QStringLiteral("format"), QStringLiteral("srt 或 ass"), QStringLiteral("format"), QStringLiteral("srt")});
     p.addOption({QStringLiteral("layout"), QStringLiteral("both / zh / ja"), QStringLiteral("layout"), QStringLiteral("both")});
-    p.addOption({QStringLiteral("model"), QStringLiteral("识别模型：large-v3-turbo / medium / small"), QStringLiteral("id")});
+    p.addOption({QStringLiteral("model"), QStringLiteral("识别模型：large-v3-turbo / large-v3-turbo-q8_0 / kotoba-v2.0 / kotoba-v2.0-q5_0 / medium / small"), QStringLiteral("id")});
     p.addOption({QStringLiteral("model-file"), QStringLiteral("直接指定 ggml 模型文件（试用其他 whisper 模型）"), QStringLiteral("path")});
+    p.addOption({QStringLiteral("no-vad"), QStringLiteral("关闭 Silero VAD 语音活动检测")});
     p.addOption({QStringLiteral("no-translate"), QStringLiteral("只识别，不翻译")});
     p.addOption({QStringLiteral("no-review"), QStringLiteral("翻译后不做全片校对（统一人名、纠正识别错误）")});
     p.addOption({QStringLiteral("no-cache"), QStringLiteral("不使用翻译缓存")});
@@ -79,6 +80,7 @@ int runCli(int argc, char** argv)
     PipelineOptions o;
     o.input = input;
     o.modelPath = modelFile.isEmpty() ? ModelManager::modelPath(modelId) : QFileInfo(modelFile).absoluteFilePath();
+    o.vad = !p.isSet(QStringLiteral("no-vad")) && Settings::vadEnabled();
     o.translate = !p.isSet(QStringLiteral("no-translate"));
     const QString decode = p.value(QStringLiteral("decode"));
     if (decode == QLatin1String("nofallback"))

@@ -279,11 +279,14 @@ SettingsDialog::SettingsDialog(QWidget* parent)
     auto* statusRow = new QHBoxLayout;
     statusRow->addWidget(m_asrStatus, 1);
     statusRow->addWidget(m_download);
+    m_vad = new QCheckBox(tr("开启语音活动检测（Silero VAD，过滤静音与 BGM，减少复读幻觉）"), this);
+    m_vad->setChecked(Settings::vadEnabled());
     auto* asrBox = new QGroupBox(tr("识别"), this);
     auto* af = new QFormLayout(asrBox);
     af->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     af->addRow(tr("模型"), m_asrModel);
     af->addRow(QString(), statusRow);
+    af->addRow(QString(), m_vad);
 
     // 输出
     m_format = new QComboBox(this);
@@ -537,6 +540,7 @@ void SettingsDialog::accept()
     Settings::setTranslateLyrics(m_lyrics->isChecked());
     Settings::setReviewEnabled(m_review->isChecked());
     Settings::setAsrModel(m_asrModel->currentData().toString());
+    Settings::setVadEnabled(m_vad->isChecked());
     Settings::setOutputFormat(SubtitleWriter::Format(m_format->currentData().toInt()));
     Settings::setLayout(SubtitleWriter::Layout(m_layout->currentData().toInt()));
     Settings::setAppearance({m_position->currentData().toBool(), m_size->currentData().toDouble()});

@@ -63,6 +63,7 @@ private:
     QComboBox* m_asrModel;
     QLabel* m_asrStatus;
     QPushButton* m_download;
+    QCheckBox* m_vad;
     QComboBox* m_format;
     QComboBox* m_layout;
     QLabel* m_cacheLabel;

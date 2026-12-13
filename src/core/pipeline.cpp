@@ -1,6 +1,7 @@
 #include "pipeline.h"
 
 #include "mediadecoder.h"
+#include "modelmanager.h"
 #include "sleepguard.h"
 
 #include <QElapsedTimer>
@@ -137,6 +138,10 @@ void Pipeline::runAll(const PipelineOptions& o)
     }
     result.loadSeconds = timer.restart() / 1000.0;
     m_transcriber->setDecoding(o.decoding);
+    if (o.vad && ModelManager::ensureVadModelSync(nullptr, &m_cancel))
+        m_transcriber->setVadModel(ModelManager::vadModelPath());
+    else
+        m_transcriber->setVadModel(QString());
     if (m_cancel) {
         emit canceled();
         return;
