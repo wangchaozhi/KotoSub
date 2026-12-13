@@ -138,6 +138,7 @@ private:
     QPushButton* m_merge;
     QPushButton* m_delete;
     QComboBox* m_asrCombo;
+    QPushButton* m_reRecognizeBtn;
     QComboBox* m_providerCombo;
     QPushButton* m_retranslateBtn;
     QPushButton* m_dictToggle;

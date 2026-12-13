@@ -275,6 +275,30 @@ WorkspacePage::WorkspacePage(QWidget* parent)
         }
     });
 
+    m_reRecognizeBtn = new QPushButton(tr("重识"), hdrViewport);
+    m_reRecognizeBtn->setStyleSheet(QStringLiteral("QPushButton { font-size: 11px; padding: 1px 6px; }"));
+    m_reRecognizeBtn->setToolTip(tr("使用当前选中的识别模型重新识别当前视频"));
+    connect(m_reRecognizeBtn, &QPushButton::clicked, this, [this] {
+        const QString id = m_asrCombo->currentData().toString();
+        if (id.isEmpty() || m_video.isEmpty())
+            return;
+        if (!ModelManager::isDownloaded(id)) {
+            ModelDownloadDialog dlg(id, this);
+            if (dlg.exec() != QDialog::Accepted) {
+                refreshModelSelectors();
+                return;
+            }
+            Settings::setAsrModel(id);
+            refreshModelSelectors();
+            emit modelSettingsChanged();
+        }
+        const QString msg = m_processing
+                                ? tr("正在处理中，是否停止当前任务并用 %1 重新识别？").arg(id)
+                                : tr("确定使用 %1 重新识别当前视频？（将清除当前进度）").arg(id);
+        if (QMessageBox::question(this, tr("重新识别"), msg) == QMessageBox::Yes)
+            emit reRecognizeRequested(id);
+    });
+
     m_providerCombo = new QComboBox(hdrViewport);
     m_providerCombo->setStyleSheet(comboCss);
     connect(m_providerCombo, &QComboBox::activated, this, [this](int index) {
@@ -757,6 +781,7 @@ void WorkspacePage::updateEditButtons()
     m_delete->setEnabled(editable && (row >= 0 || count > 0));
     // 识别与翻译模型下拉框始终可用（处理中途也可直接切换并重启）
     m_asrCombo->setEnabled(!m_retranslating);
+    m_reRecognizeBtn->setEnabled(!m_retranslating && !m_video.isEmpty());
     m_providerCombo->setEnabled(!m_retranslating);
     m_retranslateBtn->setEnabled(editable);
     m_retranslateBtn->setText(m_retranslating ? tr("翻译中…") : tr("重译"));
@@ -773,30 +798,38 @@ bool WorkspacePage::eventFilter(QObject* watched, QEvent* event)
 
 void WorkspacePage::repositionHeaderControls()
 {
-    if (!m_table || !m_asrCombo || !m_providerCombo || !m_retranslateBtn)
+    if (!m_table || !m_asrCombo || !m_reRecognizeBtn || !m_providerCombo || !m_retranslateBtn)
         return;
     QHeaderView* hdr = m_table->horizontalHeader();
     const int h = hdr->height();
     const int ctrlH = qMax(20, h - 6);
     const int y = (h - ctrlH) / 2;
+    const int btnW = 44;
+    const int gap = 4;
 
     const int jaX = hdr->sectionViewportPosition(SubtitleModel::Japanese);
     const int jaW = hdr->sectionSize(SubtitleModel::Japanese);
-    if (jaW > 90) {
+    if (jaW > 130) {
         const int x = jaX + jaW / 2 + 22;
-        const int w = qBound(80, jaX + jaW - x - 6, 165);
-        m_asrCombo->setGeometry(x, y, w, ctrlH);
+        const int avail = jaX + jaW - x - 6;
+        const int comboW = qBound(76, avail - btnW - gap, 155);
+        m_asrCombo->setGeometry(x, y, comboW, ctrlH);
         m_asrCombo->show();
+        if (x + comboW + gap + btnW <= jaX + jaW - 2) {
+            m_reRecognizeBtn->setGeometry(x + comboW + gap, y, btnW, ctrlH);
+            m_reRecognizeBtn->show();
+        } else {
+            m_reRecognizeBtn->hide();
+        }
     } else {
         m_asrCombo->hide();
+        m_reRecognizeBtn->hide();
     }
 
     const int zhX = hdr->sectionViewportPosition(SubtitleModel::Chinese);
     const int zhW = hdr->sectionSize(SubtitleModel::Chinese);
     if (zhW > 130) {
         const int x = zhX + zhW / 2 + 22;
-        const int btnW = 44;
-        const int gap = 4;
         const int avail = zhX + zhW - x - 6;
         const int comboW = qBound(76, avail - btnW - gap, 155);
         m_providerCombo->setGeometry(x, y, comboW, ctrlH);

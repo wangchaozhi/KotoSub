@@ -49,6 +49,7 @@ signals:
     void chooseFileRequested();
     void importSubtitlesRequested();
     void settingsRequested();
+    void modelSettingsChanged();
     void openHistoryRequested(const QString& videoPath, const QString& modelId, bool forceRestart);
     void batchQueueRequested(const QStringList& videoPaths, bool forceRestart);
     void returnToWorkspaceRequested();

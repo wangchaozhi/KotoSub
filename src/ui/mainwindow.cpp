@@ -116,6 +116,7 @@ MainWindow::MainWindow(QWidget* parent)
     connect(m_drop, &DropPage::chooseFileRequested, this, &MainWindow::chooseFile);
     connect(m_drop, &DropPage::importSubtitlesRequested, this, &MainWindow::importSubtitles);
     connect(m_drop, &DropPage::settingsRequested, this, &MainWindow::openSettings);
+    connect(m_drop, &DropPage::modelSettingsChanged, m_workspace, &WorkspacePage::applySettings);
     connect(m_drop, &DropPage::openHistoryRequested, this, &MainWindow::openHistory);
     connect(m_drop, &DropPage::batchQueueRequested, this, [this](const QStringList& videos, bool) {
         startFiles(videos);
@@ -663,6 +664,7 @@ bool MainWindow::ensureApiKey()
         return false;
     }
     m_drop->refreshSummary();
+    m_workspace->applySettings();
     return true;
 }
 

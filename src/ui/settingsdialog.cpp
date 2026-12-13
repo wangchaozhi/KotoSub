@@ -454,10 +454,9 @@ void SettingsDialog::loadProvider(const QString& id)
 
     const QString savedKey = Settings::apiKey(id);
     const bool hasKey = !savedKey.isEmpty();
-    m_key->clear();
     m_key->setEnabled(p.needsKey || id == QLatin1String("custom"));
+    m_key->setText(m_key->isEnabled() && hasKey ? savedKey : QString());
     m_key->setPlaceholderText(!m_key->isEnabled() ? tr("本地服务不需要 key")
-                              : hasKey             ? tr("已保存在本地配置（留空则不修改）")
                                                    : tr("粘贴 API key，保存在本地 keys.json"));
     m_clearKey->setEnabled(hasKey);
     if (!m_key->isEnabled())
@@ -547,9 +546,10 @@ void SettingsDialog::accept()
     Settings::setModelName(id == QLatin1String("local") ? m_localLlmModel->currentData().toString() : m_model->text());
     Settings::setParallel(m_parallel->value());
     Settings::setReasoningEffort(m_reasoning->currentData().toString());
-    if (!m_key->text().trimmed().isEmpty()) {
+    const QString enteredKey = m_key->text().trimmed();
+    if (!enteredKey.isEmpty() && enteredKey != Settings::apiKey(id)) {
         QString error;
-        if (!Settings::setApiKey(id, m_key->text().trimmed(), &error)) {
+        if (!Settings::setApiKey(id, enteredKey, &error)) {
             QMessageBox::warning(this, tr("保存 key 失败"), error);
             return;
         }

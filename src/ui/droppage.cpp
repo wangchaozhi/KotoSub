@@ -440,6 +440,7 @@ DropPage::DropPage(QWidget* parent)
         }
         Settings::setAsrModel(id);
         refreshSummary();
+        emit modelSettingsChanged();
     });
 
     auto* provLbl = new QLabel(tr("翻译"), this);
@@ -459,9 +460,11 @@ DropPage::DropPage(QWidget* parent)
             }
             Settings::setProviderId(id);
             refreshSummary();
+            emit modelSettingsChanged();
             return;
         }
         Settings::setProviderId(id);
+        emit modelSettingsChanged();
     });
 
     auto* settings = new QPushButton(tr("设置"), this);
