@@ -39,11 +39,11 @@
 
 ## 安装
 
-从 [Releases](https://github.com/wangchaozhi/Jimaku/releases) 下载：
+从 [Releases](https://github.com/wangchaozhi/KotoSub/releases) 下载：
 
-- **Windows**：`Jimaku-x.y.z-windows-x64.zip`，解压后运行 `Jimaku.exe`（已附带 ffmpeg）。
+- **Windows**：`KotoSub-x.y.z-windows-x64.zip`，解压后运行 `KotoSub.exe`（已附带 ffmpeg）。
   识别用 Vulkan 走显卡加速（NVIDIA / AMD / Intel 都行，不用装 CUDA），没有可用的显卡时自动用 CPU
-- **macOS 14+（Apple 芯片）**：`Jimaku-x.y.z-macos-arm64.zip`，解压后把 `Jimaku.app` 拖到“应用程序”；需要先安装 ffmpeg：`brew install ffmpeg`。
+- **macOS 14+（Apple 芯片）**：`KotoSub-x.y.z-macos-arm64.dmg`，打开镜像把 `KotoSub.app` 拖到“应用程序”；需要先安装 ffmpeg：`brew install ffmpeg`。
   安装包没有苹果开发者签名，第一次打开需要在“系统设置 > 隐私与安全性”里允许
 
 第一次处理视频时会下载识别模型（默认 large-v3-turbo，约 1.6 GB，只下载一次），并提示填写翻译服务的 API key。

@@ -12,7 +12,7 @@
 
 namespace {
 
-const char* kLatestRelease = "https://api.github.com/repos/wangchaozhi/Jimaku/releases/latest";
+const char* kLatestRelease = "https://api.github.com/repos/wangchaozhi/KotoSub/releases/latest";
 
 } // namespace
 
