@@ -189,10 +189,29 @@ MainWindow::MainWindow(QWidget* parent)
     connect(m_workspace, &WorkspacePage::retranslateRequested, this, &MainWindow::retranslate);
     connect(m_workspace, &WorkspacePage::modelSettingsChanged, m_drop, &DropPage::refreshSummary);
     connect(m_workspace, &WorkspacePage::reRecognizeRequested, this, [this](const QString&) {
-        if (m_pipeline->isRunning() || m_currentFile.isEmpty())
+        if (m_currentFile.isEmpty())
             return;
+        if (m_pipeline->isRunning()) {
+            m_pendingRestartVideo = m_currentFile;
+            m_pendingClearProject = true;
+            m_pendingClearZh = false;
+            m_pipeline->cancel();
+            return;
+        }
         Project::remove(m_currentFile);
         startFile(m_currentFile, false);
+    });
+    connect(m_workspace, &WorkspacePage::restartWithNewTranslatorRequested, this, [this] {
+        if (m_currentFile.isEmpty())
+            return;
+        if (m_pipeline->isRunning()) {
+            m_pendingRestartVideo = m_currentFile;
+            m_pendingClearProject = false;
+            m_pendingClearZh = true;
+            m_pipeline->cancel();
+            return;
+        }
+        retranslate(true);
     });
     connect(m_workspace, &WorkspacePage::cancelRequested, m_pipeline, &Pipeline::cancel);
 
@@ -286,6 +305,30 @@ MainWindow::MainWindow(QWidget* parent)
         m_drop->refreshHistory();
         if (m_trayStatus)
             m_trayStatus->setText(tr("空闲"));
+        if (!m_pendingRestartVideo.isEmpty()) {
+            const QString video = m_pendingRestartVideo;
+            const bool clearProj = m_pendingClearProject;
+            const bool clearZh = m_pendingClearZh;
+            m_pendingRestartVideo.clear();
+            m_pendingClearProject = false;
+            m_pendingClearZh = false;
+            if (clearProj) {
+                Project::remove(video);
+            } else if (clearZh) {
+                // 保留已识别的日文和覆盖区间，只清空旧译文以便新翻译模型重译
+                Project p = Project::load(video, Settings::asrModel());
+                if (!p.isEmpty()) {
+                    for (Segment& s : p.segments) {
+                        s.zh.clear();
+                        s.zhOriginal.clear();
+                    }
+                    p.complete = false;
+                    p.save();
+                }
+            }
+            startFile(video, false);
+            return;
+        }
         showDropPage();
     });
 }

@@ -55,6 +55,7 @@ signals:
     void cancelRequested();
     void retranslateRequested(bool forceAll = false);
     void reRecognizeRequested(const QString& modelId);
+    void restartWithNewTranslatorRequested();
     void modelSettingsChanged();
     void newVideoRequested();
     void settingsRequested();
@@ -75,6 +76,8 @@ private:
     void deleteSelected();
     void updateEditButtons();
     void refreshModelSelectors();
+    void repositionHeaderControls();
+    bool eventFilter(QObject* watched, QEvent* event) override;
     void seekTo(qint64 ms); // 用户跳转：没识别到的地方请求优先处理
     void showFrameAt(qint64 ms); // 暂停状态下显示指定位置的画面
     void loadPreview(const QString& video); // 系统播放器不支持的容器先转成 MP4 再预览

@@ -204,6 +204,7 @@ WorkspacePage::WorkspacePage(QWidget* parent)
     m_table->horizontalHeader()->setSectionResizeMode(SubtitleModel::Time, QHeaderView::ResizeToContents);
     m_table->horizontalHeader()->setSectionResizeMode(SubtitleModel::Japanese, QHeaderView::Stretch);
     m_table->horizontalHeader()->setSectionResizeMode(SubtitleModel::Chinese, QHeaderView::Stretch);
+    m_table->horizontalHeader()->setFixedHeight(30);
     m_table->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
     m_table->verticalHeader()->setDefaultSectionSize(m_table->fontMetrics().height() + 10);
     connect(m_table, &QTableView::clicked, this, [this](const QModelIndex& index) {
@@ -239,8 +240,18 @@ WorkspacePage::WorkspacePage(QWidget* parent)
     m_delete = tool(tr("删除"), tr("删除选中的行"), &WorkspacePage::deleteSelected);
     eb->addStretch();
 
-    m_asrCombo = new QComboBox(m_editBar);
-    m_asrCombo->setMaximumWidth(155);
+    m_dictToggle = new QPushButton(tr("查词"), m_editBar);
+    m_dictToggle->setCheckable(true);
+    m_dictToggle->setToolTip(tr("打开本地日语词典查词栏（⌘D）：点选字幕中的词语查看中文释义"));
+    eb->addWidget(m_dictToggle);
+
+    // 把识别模型、翻译模型选择器直接嵌入表头「日文」「中文」右侧，对应两列且处理中也随时可切换
+    QWidget* hdrViewport = m_table->horizontalHeader()->viewport();
+    hdrViewport->installEventFilter(this);
+    const QString comboCss = QStringLiteral("QComboBox { font-size: 11px; padding: 1px 6px; }");
+
+    m_asrCombo = new QComboBox(hdrViewport);
+    m_asrCombo->setStyleSheet(comboCss);
     connect(m_asrCombo, &QComboBox::activated, this, [this](int index) {
         const QString id = m_asrCombo->itemData(index).toString();
         if (id.isEmpty())
@@ -255,17 +266,17 @@ WorkspacePage::WorkspacePage(QWidget* parent)
         Settings::setAsrModel(id);
         refreshModelSelectors();
         emit modelSettingsChanged();
-        if (!m_video.isEmpty() && id != m_modelId
-            && QMessageBox::question(this, tr("切换识别模型"),
-                                     tr("已切换到 %1，是否立即用该模型重新识别当前视频？").arg(id))
-                   == QMessageBox::Yes) {
-            emit reRecognizeRequested(id);
+        if (!m_video.isEmpty() && id != m_modelId) {
+            const QString msg = m_processing
+                                    ? tr("正在处理中，是否停止当前任务并改用 %1 重新识别？").arg(id)
+                                    : tr("已切换到 %1，是否立即用该模型重新识别当前视频？").arg(id);
+            if (QMessageBox::question(this, tr("切换识别模型"), msg) == QMessageBox::Yes)
+                emit reRecognizeRequested(id);
         }
     });
-    eb->addWidget(m_asrCombo);
 
-    m_providerCombo = new QComboBox(m_editBar);
-    m_providerCombo->setMaximumWidth(145);
+    m_providerCombo = new QComboBox(hdrViewport);
+    m_providerCombo->setStyleSheet(comboCss);
     connect(m_providerCombo, &QComboBox::activated, this, [this](int index) {
         const QString id = m_providerCombo->itemData(index).toString();
         if (id.isEmpty())
@@ -290,19 +301,30 @@ WorkspacePage::WorkspacePage(QWidget* parent)
         Settings::setProviderId(id);
         refreshModelSelectors();
         emit modelSettingsChanged();
+        if (m_processing) {
+            if (QMessageBox::question(this, tr("切换翻译模型"),
+                                      tr("正在处理中，是否立即改用「%1」重新翻译当前视频？（已识别的日文进度会保留）").arg(p.label))
+                == QMessageBox::Yes) {
+                emit restartWithNewTranslatorRequested();
+            }
+        } else if (!m_retranslating && m_model->rowCount() > 0) {
+            if (QMessageBox::question(this, tr("切换翻译模型"),
+                                      tr("已切换到「%1」，是否立即重新翻译全部字幕？").arg(p.label))
+                == QMessageBox::Yes) {
+                emit retranslateRequested(true);
+            }
+        }
     });
-    eb->addWidget(m_providerCombo);
 
-    m_retranslateBtn = new QPushButton(tr("重译"), m_editBar);
+    m_retranslateBtn = new QPushButton(tr("重译"), hdrViewport);
+    m_retranslateBtn->setStyleSheet(QStringLiteral("QPushButton { font-size: 11px; padding: 1px 6px; }"));
     m_retranslateBtn->setToolTip(tr("使用当前选中的翻译模型重新翻译全部字幕"));
     connect(m_retranslateBtn, &QPushButton::clicked, this, [this] { emit retranslateRequested(true); });
-    eb->addWidget(m_retranslateBtn);
 
-    m_dictToggle = new QPushButton(tr("查词"), m_editBar);
-    m_dictToggle->setCheckable(true);
-    m_dictToggle->setToolTip(tr("打开本地日语词典查词栏（⌘D）：点选字幕中的词语查看中文释义"));
-    eb->addWidget(m_dictToggle);
+    connect(m_table->horizontalHeader(), &QHeaderView::sectionResized, this, &WorkspacePage::repositionHeaderControls);
+    connect(m_table->horizontalHeader(), &QHeaderView::geometriesChanged, this, &WorkspacePage::repositionHeaderControls);
     refreshModelSelectors();
+    repositionHeaderControls();
 
     m_dictBar = new DictLookupBar(this);
     m_dictBar->hide();
@@ -733,10 +755,62 @@ void WorkspacePage::updateEditButtons()
     m_split->setEnabled(editable && row >= 0 && count <= 1);
     m_merge->setEnabled(editable && row >= 0 && count <= 1 && row + 1 < m_model->rowCount());
     m_delete->setEnabled(editable && (row >= 0 || count > 0));
-    m_asrCombo->setEnabled(idle);
-    m_providerCombo->setEnabled(idle);
+    // 识别与翻译模型下拉框始终可用（处理中途也可直接切换并重启）
+    m_asrCombo->setEnabled(!m_retranslating);
+    m_providerCombo->setEnabled(!m_retranslating);
     m_retranslateBtn->setEnabled(editable);
     m_retranslateBtn->setText(m_retranslating ? tr("翻译中…") : tr("重译"));
+}
+
+bool WorkspacePage::eventFilter(QObject* watched, QEvent* event)
+{
+    if (m_table && watched == m_table->horizontalHeader()->viewport()
+        && (event->type() == QEvent::Resize || event->type() == QEvent::Show)) {
+        repositionHeaderControls();
+    }
+    return QWidget::eventFilter(watched, event);
+}
+
+void WorkspacePage::repositionHeaderControls()
+{
+    if (!m_table || !m_asrCombo || !m_providerCombo || !m_retranslateBtn)
+        return;
+    QHeaderView* hdr = m_table->horizontalHeader();
+    const int h = hdr->height();
+    const int ctrlH = qMax(20, h - 6);
+    const int y = (h - ctrlH) / 2;
+
+    const int jaX = hdr->sectionViewportPosition(SubtitleModel::Japanese);
+    const int jaW = hdr->sectionSize(SubtitleModel::Japanese);
+    if (jaW > 90) {
+        const int x = jaX + jaW / 2 + 22;
+        const int w = qBound(80, jaX + jaW - x - 6, 165);
+        m_asrCombo->setGeometry(x, y, w, ctrlH);
+        m_asrCombo->show();
+    } else {
+        m_asrCombo->hide();
+    }
+
+    const int zhX = hdr->sectionViewportPosition(SubtitleModel::Chinese);
+    const int zhW = hdr->sectionSize(SubtitleModel::Chinese);
+    if (zhW > 130) {
+        const int x = zhX + zhW / 2 + 22;
+        const int btnW = 44;
+        const int gap = 4;
+        const int avail = zhX + zhW - x - 6;
+        const int comboW = qBound(76, avail - btnW - gap, 155);
+        m_providerCombo->setGeometry(x, y, comboW, ctrlH);
+        m_providerCombo->show();
+        if (x + comboW + gap + btnW <= zhX + zhW - 2) {
+            m_retranslateBtn->setGeometry(x + comboW + gap, y, btnW, ctrlH);
+            m_retranslateBtn->show();
+        } else {
+            m_retranslateBtn->hide();
+        }
+    } else {
+        m_providerCombo->hide();
+        m_retranslateBtn->hide();
+    }
 }
 
 void WorkspacePage::refreshModelSelectors()

@@ -61,6 +61,9 @@ private:
     QString m_activeStage;
     bool m_batch = false;
     bool m_manualUpdatePending = false;
+    QString m_pendingRestartVideo;
+    bool m_pendingClearProject = false;
+    bool m_pendingClearZh = false;
     QTimer* m_queueTimer = nullptr;
     class DictionaryDownloader* m_dictDownload = nullptr;
 };
