@@ -42,7 +42,7 @@ private:
     void setupTray();
     void showMainWindow();
     void quitApp();
-    void retranslate();
+    void retranslate(bool forceAll = false);
     void showDropPage();
     void prepareFurigana(); // 开着振假名：加载字典，没有就在后台下载
 

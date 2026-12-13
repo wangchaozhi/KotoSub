@@ -10,6 +10,7 @@
 
 class DictLookupBar;
 class QAudioOutput;
+class QComboBox;
 class QLabel;
 class QMediaPlayer;
 class QPushButton;
@@ -52,7 +53,9 @@ public:
 
 signals:
     void cancelRequested();
-    void retranslateRequested();
+    void retranslateRequested(bool forceAll = false);
+    void reRecognizeRequested(const QString& modelId);
+    void modelSettingsChanged();
     void newVideoRequested();
     void settingsRequested();
     void priorityRequested(double seconds); // 预览跳到了还没识别的地方
@@ -71,6 +74,7 @@ private:
     void mergeWithNext();
     void deleteSelected();
     void updateEditButtons();
+    void refreshModelSelectors();
     void seekTo(qint64 ms); // 用户跳转：没识别到的地方请求优先处理
     void showFrameAt(qint64 ms); // 暂停状态下显示指定位置的画面
     void loadPreview(const QString& video); // 系统播放器不支持的容器先转成 MP4 再预览
@@ -130,6 +134,9 @@ private:
     QPushButton* m_split;
     QPushButton* m_merge;
     QPushButton* m_delete;
+    QComboBox* m_asrCombo;
+    QComboBox* m_providerCombo;
+    QPushButton* m_retranslateBtn;
     QPushButton* m_dictToggle;
     DictLookupBar* m_dictBar;
     QPushButton* m_newVideo;

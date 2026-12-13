@@ -187,6 +187,13 @@ MainWindow::MainWindow(QWidget* parent)
     connect(m_workspace, &WorkspacePage::settingsRequested, this, &MainWindow::openSettings);
     connect(m_workspace, &WorkspacePage::newVideoRequested, this, &MainWindow::showDropPage);
     connect(m_workspace, &WorkspacePage::retranslateRequested, this, &MainWindow::retranslate);
+    connect(m_workspace, &WorkspacePage::modelSettingsChanged, m_drop, &DropPage::refreshSummary);
+    connect(m_workspace, &WorkspacePage::reRecognizeRequested, this, [this](const QString&) {
+        if (m_pipeline->isRunning() || m_currentFile.isEmpty())
+            return;
+        Project::remove(m_currentFile);
+        startFile(m_currentFile, false);
+    });
     connect(m_workspace, &WorkspacePage::cancelRequested, m_pipeline, &Pipeline::cancel);
 
     // 边处理边推送到工作台与首页任务列表
@@ -648,13 +655,20 @@ bool MainWindow::startFile(const QString& path, bool fromQueue)
     return true;
 }
 
-void MainWindow::retranslate()
+void MainWindow::retranslate(bool forceAll)
 {
     if (m_pipeline->isRunning() || !ensureApiKey())
         return;
+    QList<Segment> segs = m_workspace->segments();
+    if (forceAll) {
+        for (Segment& s : segs) {
+            s.zh.clear();
+            s.zhOriginal.clear();
+        }
+    }
     m_retranslating = true;
     m_workspace->setRetranslating(true);
-    m_pipeline->retranslate(m_workspace->segments(), Settings::translatorConfig());
+    m_pipeline->retranslate(segs, Settings::translatorConfig());
 }
 
 void MainWindow::openSettings()

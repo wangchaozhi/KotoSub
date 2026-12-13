@@ -2,16 +2,21 @@
 
 #include "core/burner.h"
 #include "core/furigana.h"
-#include "dictpopup.h"
-#include "core/segmentedit.h"
+#include "core/localllm.h"
 #include "core/mediadecoder.h"
+#include "core/modelmanager.h"
+#include "core/segmentedit.h"
 #include "core/settings.h"
 #include "core/subtitlewriter.h"
+#include "dictpopup.h"
+#include "modeldownloaddialog.h"
+#include "settingsdialog.h"
 #include "subtitlemodel.h"
 #include "timeline.h"
 #include "videoview.h"
 
 #include <QAudioOutput>
+#include <QComboBox>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFileDialog>
@@ -28,6 +33,7 @@
 #include <QProgressDialog>
 #include <QPushButton>
 #include <QShortcut>
+#include <QSignalBlocker>
 #include <QSplitter>
 #include <QStandardPaths>
 #include <QStyle>
@@ -115,7 +121,7 @@ WorkspacePage::WorkspacePage(QWidget* parent)
     m_bannerText->setWordWrap(true);
     m_bannerText->setTextInteractionFlags(Qt::TextSelectableByMouse);
     m_retry = new QPushButton(tr("重试翻译"), m_banner);
-    connect(m_retry, &QPushButton::clicked, this, &WorkspacePage::retranslateRequested);
+    connect(m_retry, &QPushButton::clicked, this, [this] { emit retranslateRequested(false); });
     auto* bl = new QHBoxLayout(m_banner);
     bl->setContentsMargins(12, 8, 12, 8);
     bl->addWidget(m_bannerText, 1);
@@ -232,10 +238,71 @@ WorkspacePage::WorkspacePage(QWidget* parent)
     m_merge = tool(tr("与下一行合并"), tr("把选中行和下一行合成一行"), &WorkspacePage::mergeWithNext);
     m_delete = tool(tr("删除"), tr("删除选中的行"), &WorkspacePage::deleteSelected);
     eb->addStretch();
+
+    m_asrCombo = new QComboBox(m_editBar);
+    m_asrCombo->setMaximumWidth(155);
+    connect(m_asrCombo, &QComboBox::activated, this, [this](int index) {
+        const QString id = m_asrCombo->itemData(index).toString();
+        if (id.isEmpty())
+            return;
+        if (!ModelManager::isDownloaded(id)) {
+            ModelDownloadDialog dlg(id, this);
+            if (dlg.exec() != QDialog::Accepted) {
+                refreshModelSelectors();
+                return;
+            }
+        }
+        Settings::setAsrModel(id);
+        refreshModelSelectors();
+        emit modelSettingsChanged();
+        if (!m_video.isEmpty() && id != m_modelId
+            && QMessageBox::question(this, tr("切换识别模型"),
+                                     tr("已切换到 %1，是否立即用该模型重新识别当前视频？").arg(id))
+                   == QMessageBox::Yes) {
+            emit reRecognizeRequested(id);
+        }
+    });
+    eb->addWidget(m_asrCombo);
+
+    m_providerCombo = new QComboBox(m_editBar);
+    m_providerCombo->setMaximumWidth(145);
+    connect(m_providerCombo, &QComboBox::activated, this, [this](int index) {
+        const QString id = m_providerCombo->itemData(index).toString();
+        if (id.isEmpty())
+            return;
+        const TranslateProvider p = Settings::provider(id);
+        if (p.needsKey && !Settings::hasApiKey(id)) {
+            ApiKeyDialog dlg(id, this);
+            if (dlg.exec() != QDialog::Accepted) {
+                refreshModelSelectors();
+                return;
+            }
+        } else if (id == QLatin1String("local")) {
+            const QString llmId = Settings::modelName(id);
+            if (!LocalLlm::isDownloaded(llmId)) {
+                LocalLlmDownloadDialog dlg(llmId, this);
+                if (dlg.exec() != QDialog::Accepted) {
+                    refreshModelSelectors();
+                    return;
+                }
+            }
+        }
+        Settings::setProviderId(id);
+        refreshModelSelectors();
+        emit modelSettingsChanged();
+    });
+    eb->addWidget(m_providerCombo);
+
+    m_retranslateBtn = new QPushButton(tr("重译"), m_editBar);
+    m_retranslateBtn->setToolTip(tr("使用当前选中的翻译模型重新翻译全部字幕"));
+    connect(m_retranslateBtn, &QPushButton::clicked, this, [this] { emit retranslateRequested(true); });
+    eb->addWidget(m_retranslateBtn);
+
     m_dictToggle = new QPushButton(tr("查词"), m_editBar);
     m_dictToggle->setCheckable(true);
     m_dictToggle->setToolTip(tr("打开本地日语词典查词栏（⌘D）：点选字幕中的词语查看中文释义"));
     eb->addWidget(m_dictToggle);
+    refreshModelSelectors();
 
     m_dictBar = new DictLookupBar(this);
     m_dictBar->hide();
@@ -346,6 +413,7 @@ void WorkspacePage::begin(const QString& videoPath, const QString& model, const 
     m_timeline->setProcessed(m_coverage);
     m_view->setSubtitle(QString(), QString());
     loadPreview(videoPath);
+    refreshModelSelectors();
     setProcessing(true);
     updateBanner();
 }
@@ -656,7 +724,8 @@ int WorkspacePage::selectedRow() const
 
 void WorkspacePage::updateEditButtons()
 {
-    const bool editable = !m_processing && !m_retranslating && m_model->rowCount() > 0;
+    const bool idle = !m_processing && !m_retranslating;
+    const bool editable = idle && m_model->rowCount() > 0;
     const int row = selectedRow();
     const int count = m_table->selectionModel() ? int(m_table->selectionModel()->selectedRows().size()) : 0;
     m_setStart->setEnabled(editable && row >= 0 && count <= 1);
@@ -664,6 +733,43 @@ void WorkspacePage::updateEditButtons()
     m_split->setEnabled(editable && row >= 0 && count <= 1);
     m_merge->setEnabled(editable && row >= 0 && count <= 1 && row + 1 < m_model->rowCount());
     m_delete->setEnabled(editable && (row >= 0 || count > 0));
+    m_asrCombo->setEnabled(idle);
+    m_providerCombo->setEnabled(idle);
+    m_retranslateBtn->setEnabled(editable);
+    m_retranslateBtn->setText(m_retranslating ? tr("翻译中…") : tr("重译"));
+}
+
+void WorkspacePage::refreshModelSelectors()
+{
+    {
+        const QSignalBlocker b(m_asrCombo);
+        m_asrCombo->clear();
+        for (const ModelInfo& m : ModelManager::models()) {
+            const bool ok = ModelManager::isDownloaded(m.id);
+            m_asrCombo->addItem(ok ? m.id : tr("%1（未下载）").arg(m.id), m.id);
+            m_asrCombo->setItemData(m_asrCombo->count() - 1, m.description, Qt::ToolTipRole);
+        }
+        const QString cur = m_modelId.isEmpty() ? Settings::asrModel() : m_modelId;
+        const int idx = m_asrCombo->findData(cur);
+        if (idx >= 0)
+            m_asrCombo->setCurrentIndex(idx);
+        m_asrCombo->setToolTip(tr("识别模型：%1").arg(ModelManager::find(cur).description));
+    }
+    {
+        const QSignalBlocker b(m_providerCombo);
+        m_providerCombo->clear();
+        for (const TranslateProvider& p : Settings::providers()) {
+            QString text = p.label;
+            if (p.needsKey && !Settings::hasApiKey(p.id))
+                text += tr("（未配 key）");
+            m_providerCombo->addItem(text, p.id);
+        }
+        const QString cur = Settings::providerId();
+        const int idx = m_providerCombo->findData(cur);
+        if (idx >= 0)
+            m_providerCombo->setCurrentIndex(idx);
+        m_providerCombo->setToolTip(tr("切换翻译模型/服务，再点右侧「重译」即可重新翻译"));
+    }
 }
 
 void WorkspacePage::setTimeHere(bool start)
@@ -749,6 +855,7 @@ void WorkspacePage::applySettings()
     m_furigana = Settings::furigana() && FuriganaTagger::instance().isLoaded();
     m_model->setFurigana(m_furigana);
     m_lastOverlayRow = -2;
+    refreshModelSelectors();
     refreshOverlay();
 }
 
