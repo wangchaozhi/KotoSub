@@ -438,7 +438,7 @@ TranslatorConfig translatorConfig()
         c.localDictMode = true;
     } else if (providerId() == QLatin1String("local")) {
         c.localLlmModelPath = LocalLlm::modelPath(modelName());
-        c.batchSize = 20; // 本地小模型上下文和指令遵循有限，用较小批次
+        c.batchSize = 12; // 本地 3B/7B 模型批次不宜过大，避免遗漏或复读占位符
     }
     c.cacheDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + QStringLiteral("/translate");
     return c;

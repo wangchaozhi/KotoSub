@@ -91,6 +91,7 @@ int main(int argc, char** argv)
     check("count mismatch rejected", Translator::parseReply(QStringLiteral("{\"t\":[\"a\"]}"), 2).isEmpty());
     check("non-string rejected", Translator::parseReply(QStringLiteral("{\"t\":[1, 2]}"), 2).isEmpty());
     check("garbage rejected", Translator::parseReply(QStringLiteral("抱歉，我无法翻译"), 1).isEmpty());
+    check("placeholder rejected", Translator::parseReply(QStringLiteral("{\"t\":[\"第1条译文\",\"第2条译文\"]}"), 2).isEmpty());
 
     TranslatorConfig cfg;
     cfg.glossary = {{QStringLiteral("XG"), QStringLiteral("XG")}, {QStringLiteral("ジュリン"), QStringLiteral("JURIN")}};
@@ -100,7 +101,7 @@ int main(int argc, char** argv)
     check("prompt asks for simplified chinese", system.contains(QStringLiteral("简体中文")));
     check("system prompt stays static without glossary", !system.contains(QStringLiteral("JURIN")));
     const QJsonObject user = QJsonDocument::fromJson(msgs.at(1).toObject().value(QStringLiteral("content")).toString().toUtf8()).object();
-    expectEq("user payload lines", user.value(QStringLiteral("lines")).toArray().at(0).toArray().at(1).toString(),
+    expectEq("user payload lines", user.value(QStringLiteral("lines")).toArray().at(0).toString(),
              QStringLiteral("こんにちは ジュリン"));
     expectEq("user payload context", user.value(QStringLiteral("before")).toArray().at(0).toString(), QStringLiteral("前"));
     check("empty after omitted", !user.contains(QStringLiteral("after")));
@@ -116,7 +117,7 @@ int main(int argc, char** argv)
     const QJsonObject grouped = QJsonDocument::fromJson(
         tr.buildMessages({QStringLiteral("なぜ"), QStringLiteral("世界から?"), QStringLiteral("XG")}, {}, {}).at(1).toObject()
             .value(QStringLiteral("content")).toString().toUtf8()).object();
-    expectEq("payload sentence id", grouped.value(QStringLiteral("lines")).toArray().at(2).toArray().at(0).toInt(), 1);
+    expectEq("payload sentence id", grouped.value(QStringLiteral("s")).toArray().at(2).toInt(), 1);
 
     // 字幕风格
     expectEq("style trailing period", Translator::applySubtitleStyle(QStringLiteral("全体成员都是日本人。")), QStringLiteral("全体成员都是日本人"));

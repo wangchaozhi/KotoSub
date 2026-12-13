@@ -29,14 +29,15 @@
 namespace {
 
 // 提示词改了就把版本号加一，旧缓存自然失效
-const char* kPromptVersion = "v3";
+const char* kPromptVersion = "v4";
 
 const char* kTranslatePrompt =
-    "你是专业的日译中字幕译者。用户发来一个 JSON：lines 是需要翻译的日文字幕数组，每项为 [句号s, \"日文\"]；"
+    "你是专业的日译中字幕译者。用户发来一个 JSON：lines 是需要逐条翻译的日文字幕字符串数组；"
+    "可选字段 s 是与 lines 等长的句号数组（句号相同的连续几条属于同一句话）；"
     "可选字段 before / after 是前后文（只用来理解语境，不要翻译），glossary 是 [[\"日文\",\"中文\"],...] 术语表（必须使用）。\n"
     "要求：\n"
     "1. 译成自然、口语化的简体中文（不要用繁体字），符合字幕阅读习惯，不加任何解释或注释。\n"
-    "2. 句号 s 相同的连续几条是同一句话被切成了几段：先把整句理解并翻译成通顺的中文，"
+    "2. 若提供 s，句号相同的连续几条是同一句话被切成了几段：先把整句理解并翻译成通顺的中文，"
     "再把译文按中文语序分成同样多段，依次对应这几条，每段尽量对应该条日文所说的内容；每段都不能为空。\n"
     "3. 输出条数和顺序必须与 lines 完全一致，不得合并或遗漏。\n"
     "4. 原文来自语音识别，可能有同音错字，请结合上下文按正确的意思翻译；人名、团体名前后保持一致，外来语用通行译名。"
@@ -180,7 +181,18 @@ QStringList Translator::parseReply(const QString& content, int expected)
     } else if (arrStart >= 0) {
         result = toStringList(QJsonDocument::fromJson(stripJson(content, QLatin1Char('['), QLatin1Char(']')).toUtf8()).array());
     }
-    return result.size() == expected ? result : QStringList();
+    if (result.size() != expected)
+        return {};
+    // 拦截小模型照抄模板占位符（如 "第1条译文"）
+    static const QRegularExpression placeholder(QStringLiteral("^第\\s*\\d+\\s*条译文$"));
+    int placeholderHits = 0;
+    for (const QString& s : result) {
+        if (placeholder.match(s).hasMatch())
+            ++placeholderHits;
+    }
+    if (placeholderHits > 0)
+        return {};
+    return result;
 }
 
 QList<int> Translator::sentenceGroups(const QStringList& lines)
@@ -251,16 +263,19 @@ QJsonArray Translator::buildMessages(const QStringList& lines, const QStringList
     system += QStringLiteral("日语的语气词、感叹词、应答（うん、あー、いいね、はい 等）一定要译成对应的中文（嗯、啊、不错、是），不要原样返回日文。\n");
     if (m_config.subtitleStyle)
         system += QStringLiteral("6. 每段译文尽量简短，一般不超过 16 个汉字。\n");
-    system += QStringLiteral("只输出 JSON：{\"t\": [\"第1条译文\", \"第2条译文\", ...]}");
+    system += QStringLiteral("只输出 JSON 对象，键为 \"t\"，值为与 lines 等长的中文译文字符串数组，例如 {\"t\": [\"你好\", \"再见\"]}。必须输出真实译文，禁止输出占位符。");
 
     const QList<int> groups = sentenceGroups(lines);
-    QJsonArray items;
-    QString haystack;
-    for (int k = 0; k < lines.size(); ++k) {
-        items.append(QJsonArray{groups[k], lines[k]});
-        haystack += lines[k];
-        haystack += QLatin1Char('\n');
+    bool hasMultiLineSentence = false;
+    QJsonArray groupArr;
+    for (int k = 0; k < groups.size(); ++k) {
+        groupArr.append(groups[k]);
+        if (k > 0 && groups[k] == groups[k - 1])
+            hasMultiLineSentence = true;
     }
+    QString haystack;
+    for (const QString& s : lines)
+        haystack += s + QLatin1Char('\n');
     for (const QString& s : before)
         haystack += s + QLatin1Char('\n');
     for (const QString& s : after)
@@ -272,7 +287,9 @@ QJsonArray Translator::buildMessages(const QStringList& lines, const QStringList
         payload.insert(QStringLiteral("glossary"), matchedGlossary);
     if (!before.isEmpty())
         payload.insert(QStringLiteral("before"), QJsonArray::fromStringList(before));
-    payload.insert(QStringLiteral("lines"), items);
+    payload.insert(QStringLiteral("lines"), QJsonArray::fromStringList(lines));
+    if (hasMultiLineSentence)
+        payload.insert(QStringLiteral("s"), groupArr);
     if (!after.isEmpty())
         payload.insert(QStringLiteral("after"), QJsonArray::fromStringList(after));
     return QJsonArray{
