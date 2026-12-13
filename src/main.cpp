@@ -2,9 +2,12 @@
 #include "ui/mainwindow.h"
 
 #include <QApplication>
+#include <QDir>
 #include <QFileInfo>
 #include <QIcon>
 #include <QMessageBox>
+#include <QStandardPaths>
+#include <QSystemTrayIcon>
 #include <QTimer>
 #include <cstring>
 
@@ -36,10 +39,20 @@ protected:
 int main(int argc, char** argv)
 {
     // QSettings、模型目录（AppDataLocation）都依赖这几个名字，必须在任何读取之前设置
-    QCoreApplication::setOrganizationName(QStringLiteral("Jimaku"));
+    QCoreApplication::setOrganizationName(QStringLiteral("KotoSub"));
     QCoreApplication::setOrganizationDomain(QStringLiteral("wangchaozhi.github.io"));
-    QCoreApplication::setApplicationName(QStringLiteral("Jimaku"));
+    QCoreApplication::setApplicationName(QStringLiteral("KotoSub"));
     QCoreApplication::setApplicationVersion(QStringLiteral(APP_VERSION));
+
+    // 从旧名 Jimaku 平滑迁移本地数据目录（已下载的识别模型、本地词典、历史进度，无需重新下载）
+    {
+        const QString curData = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+        const QString oldData = QString(curData).replace(QStringLiteral("KotoSub"), QStringLiteral("Jimaku"));
+        if (oldData != curData && QDir(oldData).exists() && !QDir(curData).exists()) {
+            QDir().mkpath(QFileInfo(curData).absolutePath());
+            QDir().rename(oldData, curData);
+        }
+    }
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--cli") == 0)
@@ -47,15 +60,19 @@ int main(int argc, char** argv)
     }
 
     QApplication app(argc, argv);
-    QApplication::setApplicationDisplayName(QStringLiteral("Jimaku"));
-    QApplication::setWindowIcon(QIcon(QStringLiteral(":/resources/icons/jimaku-256.png")));
+    QApplication::setApplicationDisplayName(QStringLiteral("KotoSub"));
+    QApplication::setWindowIcon(QIcon(QStringLiteral(":/resources/icons/kotosub-256.png")));
 #ifdef Q_OS_MACOS
     app.installEventFilter(new MessageBoxIcon(&app));
 #endif
-    MainWindow w;
-    w.show();
-    // Jimaku 视频.mp4：启动后直接开始处理
     const QStringList args = QApplication::arguments();
+    const bool startMinimized = args.contains(QStringLiteral("--minimized")) && QSystemTrayIcon::isSystemTrayAvailable();
+    if (QSystemTrayIcon::isSystemTrayAvailable())
+        app.setQuitOnLastWindowClosed(false);
+    MainWindow w;
+    if (!startMinimized)
+        w.show();
+    // Jimaku 视频.mp4：启动后直接开始处理
     if (args.size() > 1 && QFileInfo(args.last()).isFile())
         QTimer::singleShot(0, &w, [&w, path = args.last()] { w.openFile(QFileInfo(path).absoluteFilePath()); });
     return QApplication::exec();

@@ -11,6 +11,10 @@
 #include <map>
 #include <numeric>
 
+namespace {
+constexpr double kEarlyTermsMinSeconds = 600; // 10 分钟以上的视频才在识别中途先提取一次术语
+}
+
 Pipeline::Pipeline(QObject* parent)
     : QObject(parent)
     , m_transcriber(std::make_unique<Transcriber>())
@@ -143,14 +147,23 @@ void Pipeline::runAll(const PipelineOptions& o)
     emit coverageChanged(coverage.ranges());
 
     Translator translator(o.translator);
-    const int batch = qMin(10, o.translator.batchSize); // 小批：字幕更快出现译文
+    std::atomic_bool stopped{false};
+    if (o.translate) {
+        QString prepErr;
+        if (!translator.prepare(&prepErr, &m_cancel)) {
+            stopped = true;
+            result.translateError = classifyError(prepErr);
+            result.lastTranslateError = prepErr;
+        }
+    }
+    // 第一批小：字幕尽快出现译文；之后用大批，系统提示词和术语表摊到更多行上，请求数也少
+    int batch = qMax(1, qMin(o.translator.firstBatchSize, o.translator.batchSize));
     const int slack = 6;                                // 为了让一批在句末结束，最多多带几行
     const int ctx = o.translator.contextLines;
     QThreadPool pool;
     pool.setMaxThreadCount(qMax(1, o.translator.parallel));
     QMutex mutex; // 保护 zh 结果和错误信息
     QHash<int, QString> zh;
-    std::atomic_bool stopped{false};
     bool termsStarted = false;
     QList<int> pending; // 已定稿、还没提交翻译的行
     if (o.translate) {
@@ -188,6 +201,7 @@ void Pipeline::runAll(const PipelineOptions& o)
                 ++n;
             const QList<int> ids = pending.mid(0, n);
             pending.remove(0, n);
+            batch = qMax(1, o.translator.batchSize);
             QStringList src;
             for (int id : ids)
                 src << all[id].ja;
@@ -222,8 +236,9 @@ void Pipeline::runAll(const PipelineOptions& o)
                 pending << s.id;
         }
         emit linesAdded(fresh);
-        // 长视频：攒够 60 行就先提取一次人名等专有名词，之后的翻译都用统一译法
-        if (o.translate && !termsStarted && all.size() >= 60) {
+        // 长视频：攒够 60 行就先提取一次人名等专有名词，之后的翻译都用统一译法。
+        // 短视频不提前提取：术语回来时大部分行已经翻完了，反正最后的全片校对还会再提取一次
+        if (o.translate && !termsStarted && all.size() >= 60 && result.mediaDuration >= kEarlyTermsMinSeconds) {
             termsStarted = true;
             const QList<Segment> snapshot = all;
             pool.start([&, snapshot] {

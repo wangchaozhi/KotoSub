@@ -1,9 +1,12 @@
 #include "mainwindow.h"
 
+#include "core/dictionary.h"
 #include "core/furigana.h"
+#include "core/localllm.h"
 #include "core/modelmanager.h"
 #include "core/settings.h"
 #include "core/subtitlereader.h"
+#include "dictpopup.h"
 #include "droppage.h"
 #include "modeldownloaddialog.h"
 #include "settingsdialog.h"
@@ -21,6 +24,7 @@
 #include <QPushButton>
 #include <QStackedWidget>
 #include <QStandardPaths>
+#include <QSystemTrayIcon>
 #include <QTimer>
 #include <QUndoStack>
 
@@ -44,7 +48,7 @@ MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent)
     , m_pipeline(new Pipeline(this))
 {
-    setWindowTitle(QStringLiteral("Jimaku"));
+    setWindowTitle(QStringLiteral("KotoSub"));
     setAcceptDrops(true);
     resize(960, 640);
 
@@ -71,41 +75,115 @@ MainWindow::MainWindow(QWidget* parent)
     editMenu->addAction(undo);
     editMenu->addAction(redo);
 
-    // 检查更新：启动时自动（一天一次，静默），帮助菜单里手动
-    auto* updates = new UpdateChecker(this);
-    connect(updates, &UpdateChecker::updateAvailable, m_drop, &DropPage::showUpdate);
-    auto* help = menuBar()->addMenu(tr("帮助"));
-    help->addAction(tr("检查更新…"), this, [this, updates] {
-        auto* box = new QObject(this); // 手动检查的结果弹窗，收到一次后断开
-        connect(updates, &UpdateChecker::updateAvailable, box, [this, box](const QString& v, const QString& url) {
-            box->deleteLater();
-            if (QMessageBox::question(this, tr("检查更新"), tr("发现新版本 %1，要打开下载页吗？").arg(v)) == QMessageBox::Yes)
-                QDesktopServices::openUrl(QUrl(url));
-        });
-        connect(updates, &UpdateChecker::upToDate, box, [this, box] {
-            box->deleteLater();
-            QMessageBox::information(this, tr("检查更新"), tr("已经是最新版本（%1）").arg(QStringLiteral(APP_VERSION)));
-        });
-        connect(updates, &UpdateChecker::failed, box, [this, box](const QString& e) {
-            box->deleteLater();
-            QMessageBox::warning(this, tr("检查更新"), tr("检查失败：%1").arg(e));
-        });
-        updates->check(false);
+    // 检查更新：启动时自动（一天一次，静默），菜单栏、托盘、设置里均可手动触发
+    m_updates = new UpdateChecker(this);
+    connect(m_updates, &UpdateChecker::updateAvailable, this, [this](const QString& v, const QString& url, const QString&) {
+        m_drop->showUpdate(v, url);
     });
-    QTimer::singleShot(3000, updates, [updates] { updates->check(true); });
+    auto* help = menuBar()->addMenu(tr("帮助"));
+    help->addAction(tr("检查更新…"), this, &MainWindow::checkUpdatesManual);
+    QTimer::singleShot(3000, m_updates, [this] { m_updates->check(true); });
     QTimer::singleShot(0, this, &MainWindow::prepareFurigana);
+    setupTray();
 
     connect(m_drop, &DropPage::chooseFileRequested, this, &MainWindow::chooseFile);
+    connect(m_drop, &DropPage::importSubtitlesRequested, this, &MainWindow::importSubtitles);
     connect(m_drop, &DropPage::settingsRequested, this, &MainWindow::openSettings);
+    connect(m_drop, &DropPage::openHistoryRequested, this, &MainWindow::openHistory);
+    connect(m_drop, &DropPage::batchQueueRequested, this, [this](const QStringList& videos, bool) {
+        startFiles(videos);
+    });
+    connect(m_drop, &DropPage::returnToWorkspaceRequested, this, [this] { m_pages->setCurrentWidget(m_workspace); });
+    connect(m_drop, &DropPage::cancelActiveTaskRequested, m_pipeline, &Pipeline::cancel);
+    connect(m_drop, &DropPage::taskMoveTopRequested, this, [this](int idx) {
+        if (idx < 0 || idx >= m_tasks.size() || m_tasks[idx].status != TaskItem::Queued)
+            return;
+        int target = 0;
+        for (int i = 0; i < m_tasks.size(); ++i) {
+            if (m_tasks[i].status == TaskItem::Running) {
+                target = i + 1;
+                break;
+            }
+        }
+        if (idx != target && target < m_tasks.size()) {
+            const TaskItem item = m_tasks.takeAt(idx);
+            if (idx < target)
+                --target;
+            m_tasks.insert(target, item);
+            if (m_activeTask >= 0) {
+                for (int i = 0; i < m_tasks.size(); ++i)
+                    if (m_tasks[i].status == TaskItem::Running)
+                        m_activeTask = i;
+            }
+            syncTasksToUi();
+        }
+    });
+    connect(m_drop, &DropPage::taskRemoveRequested, this, [this](int idx) {
+        if (idx < 0 || idx >= m_tasks.size() || m_tasks[idx].status == TaskItem::Running)
+            return;
+        m_tasks.removeAt(idx);
+        if (m_activeTask > idx)
+            --m_activeTask;
+        syncTasksToUi();
+    });
+    connect(m_drop, &DropPage::taskRetryRequested, this, [this](int idx) {
+        if (idx < 0 || idx >= m_tasks.size())
+            return;
+        m_tasks[idx].status = TaskItem::Queued;
+        m_tasks[idx].detail.clear();
+        m_tasks[idx].progress = 0;
+        syncTasksToUi();
+        if (!m_pipeline->isRunning())
+            startNextInQueue();
+    });
+    connect(m_drop, &DropPage::clearFinishedTasksRequested, this, [this] {
+        for (int i = int(m_tasks.size()) - 1; i >= 0; --i) {
+            const auto st = m_tasks[i].status;
+            if (st == TaskItem::Done || st == TaskItem::Failed || st == TaskItem::Canceled) {
+                m_tasks.removeAt(i);
+                if (m_activeTask > i)
+                    --m_activeTask;
+            }
+        }
+        syncTasksToUi();
+    });
+    connect(m_drop, &DropPage::clearQueuedTasksRequested, this, [this] {
+        for (int i = int(m_tasks.size()) - 1; i >= 0; --i) {
+            if (m_tasks[i].status == TaskItem::Queued) {
+                m_tasks.removeAt(i);
+                if (m_activeTask > i)
+                    --m_activeTask;
+            }
+        }
+        syncTasksToUi();
+    });
     connect(m_workspace, &WorkspacePage::settingsRequested, this, &MainWindow::openSettings);
     connect(m_workspace, &WorkspacePage::newVideoRequested, this, &MainWindow::showDropPage);
     connect(m_workspace, &WorkspacePage::retranslateRequested, this, &MainWindow::retranslate);
     connect(m_workspace, &WorkspacePage::cancelRequested, m_pipeline, &Pipeline::cancel);
 
-    // 边处理边推送到工作台
+    // 边处理边推送到工作台与首页任务列表
     connect(m_pipeline, &Pipeline::stageChanged, this, [this](Pipeline::Stage s) {
-        if (!m_retranslating)
-            m_workspace->setStage(Pipeline::stageName(s));
+        if (!m_retranslating) {
+            m_activeStage = Pipeline::stageName(s);
+            m_workspace->setStage(m_activeStage);
+            if (m_activeTask >= 0 && m_activeTask < m_tasks.size()) {
+                m_tasks[m_activeTask].stage = m_activeStage;
+                m_drop->updateActiveTask(m_activeStage, m_tasks[m_activeTask].progress);
+            }
+        }
+    });
+    connect(m_pipeline, &Pipeline::progressChanged, this, [this](double p) {
+        if (!m_retranslating && m_activeTask >= 0 && m_activeTask < m_tasks.size()) {
+            m_tasks[m_activeTask].progress = p;
+            m_drop->updateActiveTask(m_activeStage, p);
+            if (m_trayStatus) {
+                const int pct = qBound(0, int(p * 100 + 0.5), 100);
+                m_trayStatus->setText(tr("处理中：%1 · %2 %3%")
+                                          .arg(QFileInfo(m_tasks[m_activeTask].path).fileName(), m_activeStage)
+                                          .arg(pct));
+            }
+        }
     });
     connect(m_pipeline, &Pipeline::linesAdded, m_workspace, &WorkspacePage::addLines);
     connect(m_pipeline, &Pipeline::translated, m_workspace, &WorkspacePage::addTranslations);
@@ -117,21 +195,45 @@ MainWindow::MainWindow(QWidget* parent)
         if (m_retranslating) {
             m_retranslating = false;
             m_workspace->setRetranslated(r);
+            m_drop->refreshHistory();
             return;
         }
         m_workspace->finish(r);
-        if (!m_queue.isEmpty())
-            QTimer::singleShot(1500, this, &MainWindow::startNextInQueue);
-        else
-            m_batch = false;
+        if (m_activeTask >= 0 && m_activeTask < m_tasks.size()) {
+            m_tasks[m_activeTask].status = TaskItem::Done;
+            m_tasks[m_activeTask].progress = 1.0;
+            m_tasks[m_activeTask].detail = tr("已完成 · %1 行字幕").arg(r.segments.size());
+        }
+        m_activeTask = -1;
+        syncTasksToUi();
+        m_drop->refreshHistory();
+        if (m_trayStatus)
+            m_trayStatus->setText(tr("空闲"));
+        if (m_tray && !isVisible()) {
+            m_tray->showMessage(tr("字幕已生成"),
+                                tr("%1（%2 行）").arg(QFileInfo(m_currentFile).fileName()).arg(r.segments.size()),
+                                QSystemTrayIcon::Information, 4000);
+        }
+        QTimer::singleShot(1200, this, &MainWindow::startNextInQueue);
     });
     connect(m_pipeline, &Pipeline::failed, this, [this](const TaskError& e) {
         m_retranslating = false;
         m_workspace->fail(e);
-        if (!m_queue.isEmpty()) // 一个失败不影响后面的
-            QTimer::singleShot(1500, this, &MainWindow::startNextInQueue);
-        else
-            m_batch = false;
+        if (m_activeTask >= 0 && m_activeTask < m_tasks.size()) {
+            m_tasks[m_activeTask].status = TaskItem::Failed;
+            m_tasks[m_activeTask].detail = e.message;
+        }
+        m_activeTask = -1;
+        syncTasksToUi();
+        m_drop->refreshHistory();
+        if (m_trayStatus)
+            m_trayStatus->setText(tr("空闲"));
+        if (m_tray && !isVisible()) {
+            m_tray->showMessage(tr("处理失败"),
+                                tr("%1：%2").arg(QFileInfo(m_currentFile).fileName(), e.message),
+                                QSystemTrayIcon::Warning, 5000);
+        }
+        QTimer::singleShot(1200, this, &MainWindow::startNextInQueue);
     });
     connect(m_pipeline, &Pipeline::canceled, this, [this] {
         if (m_retranslating) {
@@ -139,8 +241,16 @@ MainWindow::MainWindow(QWidget* parent)
             m_workspace->setRetranslating(false);
             return;
         }
-        m_queue.clear(); // 取消就整个队列都停下
+        if (m_activeTask >= 0 && m_activeTask < m_tasks.size()) {
+            m_tasks[m_activeTask].status = TaskItem::Canceled;
+            m_tasks[m_activeTask].detail = tr("已取消");
+        }
+        m_activeTask = -1;
         m_batch = false;
+        syncTasksToUi();
+        m_drop->refreshHistory();
+        if (m_trayStatus)
+            m_trayStatus->setText(tr("空闲"));
         showDropPage();
     });
 }
@@ -148,14 +258,15 @@ MainWindow::MainWindow(QWidget* parent)
 void MainWindow::showDropPage()
 {
     m_workspace->stopPlayback();
+    m_drop->refreshHistory();
     m_pages->setCurrentWidget(m_drop);
 }
 
 void MainWindow::dragEnterEvent(QDragEnterEvent* event)
 {
-    if (!m_pipeline->isRunning() && !localFiles(event->mimeData()).isEmpty()) {
+    if (!localFiles(event->mimeData()).isEmpty()) {
         event->acceptProposedAction();
-        showDropPage();
+        m_pages->setCurrentWidget(m_drop);
         m_drop->setHighlighted(true);
     }
 }
@@ -177,19 +288,99 @@ void MainWindow::dropEvent(QDropEvent* event)
 
 void MainWindow::closeEvent(QCloseEvent* event)
 {
+    // 开启了"关闭窗口时最小化到托盘"且不是主动点退出：隐藏到托盘，后台任务照常运行
+    if (!m_reallyQuit && m_tray && m_tray->isVisible() && Settings::closeToTray()) {
+        hide();
+        event->ignore();
+        return;
+    }
     if (m_pipeline->isRunning()
         && QMessageBox::question(this, tr("正在处理"), tr("字幕还没生成完，确定要退出吗？")) != QMessageBox::Yes) {
+        m_reallyQuit = false;
         event->ignore();
         return;
     }
     m_pipeline->cancel();
+    if (m_tray)
+        m_tray->hide();
     event->accept();
+}
+
+void MainWindow::setupTray()
+{
+    if (!QSystemTrayIcon::isSystemTrayAvailable())
+        return;
+    m_tray = new QSystemTrayIcon(QIcon(QStringLiteral(":/resources/icons/kotosub-256.png")), this);
+    m_tray->setToolTip(QStringLiteral("KotoSub"));
+    auto* menu = new QMenu(this);
+    m_trayStatus = menu->addAction(tr("空闲"));
+    m_trayStatus->setEnabled(false);
+    menu->addSeparator();
+    menu->addAction(tr("显示主窗口"), this, &MainWindow::showMainWindow);
+    menu->addAction(tr("历史记录…"), this, [this] {
+        showMainWindow();
+        m_drop->openHistoryDialog();
+    });
+    menu->addAction(tr("任务队列…"), this, [this] {
+        showMainWindow();
+        m_drop->openQueueDialog();
+    });
+    menu->addSeparator();
+    menu->addAction(tr("检查更新…"), this, &MainWindow::checkUpdatesManual);
+    menu->addAction(tr("设置…"), this, [this] {
+        showMainWindow();
+        openSettings();
+    });
+    menu->addSeparator();
+    menu->addAction(tr("退出 KotoSub"), this, &MainWindow::quitApp);
+    m_tray->setContextMenu(menu);
+    connect(m_tray, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
+        if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick)
+            showMainWindow();
+    });
+    connect(m_tray, &QSystemTrayIcon::messageClicked, this, &MainWindow::showMainWindow);
+    m_tray->show();
+}
+
+void MainWindow::showMainWindow()
+{
+    showNormal();
+    raise();
+    activateWindow();
+}
+
+void MainWindow::quitApp()
+{
+    m_reallyQuit = true;
+    close();
+    if (!isVisible())
+        qApp->quit();
+}
+
+void MainWindow::checkUpdatesManual()
+{
+    auto* box = new QObject(this);
+    connect(m_updates, &UpdateChecker::updateAvailable, box, [this, box](const QString& v, const QString& url, const QString& notes) {
+        box->deleteLater();
+        QString msg = tr("发现新版本 %1（当前 %2），是否前往下载？").arg(v, QStringLiteral(APP_VERSION));
+        if (!notes.isEmpty())
+            msg += QStringLiteral("\n\n") + notes.left(320);
+        if (QMessageBox::question(this, tr("检查更新"), msg) == QMessageBox::Yes)
+            QDesktopServices::openUrl(QUrl(url));
+    });
+    connect(m_updates, &UpdateChecker::upToDate, box, [this, box] {
+        box->deleteLater();
+        QMessageBox::information(this, tr("检查更新"), tr("当前已是最新版本（v%1）").arg(QStringLiteral(APP_VERSION)));
+    });
+    connect(m_updates, &UpdateChecker::failed, box, [this, box](const QString& e) {
+        box->deleteLater();
+        QMessageBox::warning(this, tr("检查更新"), tr("检查失败：%1").arg(e));
+    });
+    m_updates->check(false);
 }
 
 void MainWindow::chooseFile()
 {
-    if (m_pipeline->isRunning())
-        return;
     const QStringList paths = QFileDialog::getOpenFileNames(
         this, tr("选择日语视频（可以多选，依次处理）"), QStandardPaths::writableLocation(QStandardPaths::MoviesLocation),
         tr("视频或音频 (*.mp4 *.mkv *.mov *.avi *.webm *.flv *.ts *.m4v *.mp3 *.m4a *.wav *.flac *.aac *.ogg);;所有文件 (*)"));
@@ -197,23 +388,145 @@ void MainWindow::chooseFile()
         startFiles(paths);
 }
 
+void MainWindow::syncTasksToUi()
+{
+    int queued = 0;
+    for (const TaskItem& t : m_tasks) {
+        if (t.status == TaskItem::Queued)
+            ++queued;
+    }
+    m_workspace->setQueueCount(queued);
+    m_drop->setTasks(m_tasks);
+}
+
 void MainWindow::startFiles(const QStringList& paths)
 {
-    if (m_pipeline->isRunning() || paths.isEmpty())
+    if (paths.isEmpty())
         return;
-    m_batch = paths.size() > 1;
-    m_queue = paths.mid(1);
-    m_workspace->setQueueCount(int(m_queue.size()));
-    startFile(paths.first());
+    const bool busy = m_pipeline->isRunning();
+    if (!busy && paths.size() == 1) {
+        // 单个视频且空闲：如果已处理过，直接弹窗询问打开或重做
+        const QString path = paths.first();
+        const QString model = Settings::asrModel();
+        Project previous = Project::load(path, model);
+        if (previous.complete) {
+            QMessageBox box(QMessageBox::Question, tr("已经处理过"), tr("这个视频之前已经生成过字幕。"), QMessageBox::NoButton, this);
+            QPushButton* open = box.addButton(tr("打开上次的结果"), QMessageBox::AcceptRole);
+            QPushButton* redo = box.addButton(tr("重新处理"), QMessageBox::DestructiveRole);
+            box.addButton(QMessageBox::Cancel);
+            box.setDefaultButton(open);
+            box.exec();
+            if (box.clickedButton() == open) {
+                m_currentFile = path;
+                m_workspace->openResult(previous);
+                m_pages->setCurrentWidget(m_workspace);
+                return;
+            }
+            if (box.clickedButton() != redo)
+                return;
+            Project::remove(path);
+        }
+    }
+
+    for (const QString& p : paths) {
+        const bool exists = std::any_of(m_tasks.cbegin(), m_tasks.cend(), [&](const TaskItem& t) {
+            return t.path == p && (t.status == TaskItem::Queued || t.status == TaskItem::Running);
+        });
+        if (!exists)
+            m_tasks.append({p, TaskItem::Queued});
+    }
+    if (paths.size() > 1)
+        m_batch = true;
+    syncTasksToUi();
+
+    if (busy) {
+        m_drop->showQueueTab();
+        return;
+    }
+    startNextInQueue();
+}
+
+void MainWindow::openHistory(const QString& video, const QString& modelId, bool forceRestart)
+{
+    if (!QFileInfo::exists(video)) {
+        QMessageBox::warning(this, tr("文件不存在"), tr("原视频文件已不存在或被移动：\n%1").arg(video));
+        m_drop->refreshHistory();
+        return;
+    }
+    if (m_pipeline->isRunning()) {
+        if (video == m_currentFile) {
+            m_pages->setCurrentWidget(m_workspace);
+            return;
+        }
+        const QString model = modelId.isEmpty() ? Settings::asrModel() : modelId;
+        const Project p = Project::load(video, model);
+        if (!forceRestart && p.complete) {
+            QMessageBox::information(this, tr("正在处理中"),
+                                     tr("当前有视频正在后台处理，完成后可打开其他历史结果。\n点「回到工作台」可查看当前进度。"));
+            return;
+        }
+        if (forceRestart)
+            Project::remove(video);
+        startFiles({video});
+        return;
+    }
+    if (forceRestart) {
+        Project::remove(video);
+        startFiles({video});
+        return;
+    }
+    const QString model = modelId.isEmpty() ? Settings::asrModel() : modelId;
+    const Project p = Project::load(video, model);
+    if (p.complete) {
+        m_currentFile = video;
+        m_workspace->openResult(p);
+        m_pages->setCurrentWidget(m_workspace);
+        return;
+    }
+    // 未完成的历史记录：加入任务并从断点续跑
+    m_tasks.append({video, TaskItem::Queued});
+    syncTasksToUi();
+    startNextInQueue();
 }
 
 void MainWindow::startNextInQueue()
 {
-    if (m_pipeline->isRunning() || m_queue.isEmpty())
+    if (m_pipeline->isRunning())
         return;
-    const QString next = m_queue.takeFirst();
-    m_workspace->setQueueCount(int(m_queue.size()));
-    startFile(next);
+    while (true) {
+        int nextIdx = -1;
+        for (int i = 0; i < m_tasks.size(); ++i) {
+            if (m_tasks[i].status == TaskItem::Queued) {
+                nextIdx = i;
+                break;
+            }
+        }
+        if (nextIdx < 0) {
+            m_activeTask = -1;
+            m_batch = false;
+            syncTasksToUi();
+            return;
+        }
+        const QString path = m_tasks[nextIdx].path;
+        if (m_batch && Project::load(path, Settings::asrModel()).complete) {
+            m_tasks[nextIdx].status = TaskItem::Done;
+            m_tasks[nextIdx].detail = tr("已处理过（自动跳过）");
+            continue;
+        }
+        m_activeTask = nextIdx;
+        m_activeStage = tr("准备中…");
+        m_tasks[nextIdx].status = TaskItem::Running;
+        m_tasks[nextIdx].stage = m_activeStage;
+        m_tasks[nextIdx].progress = 0;
+        syncTasksToUi();
+        if (!startFile(path, true)) {
+            m_tasks[nextIdx].status = TaskItem::Canceled;
+            m_tasks[nextIdx].detail = tr("未开始");
+            m_activeTask = -1;
+            syncTasksToUi();
+        }
+        return;
+    }
 }
 
 void MainWindow::importSubtitles()
@@ -252,11 +565,26 @@ bool MainWindow::ensureModel()
 bool MainWindow::ensureApiKey()
 {
     const TranslateProvider p = Settings::provider(Settings::providerId());
+    if (p.id == QLatin1String("dict"))
+        return DictInstallDialog::ensureInstalled(this);
+    if (p.id == QLatin1String("local")) {
+        if (LocalLlm::findServerExecutable().isEmpty()) {
+            QMessageBox::warning(this, tr("未找到 llama-server"),
+                                 tr("使用内置本地模型翻译需要 llama-server：\n"
+                                    "macOS 请在终端运行：brew install llama.cpp\n"
+                                    "Windows 请将 llama-server.exe 放到程序同目录。"));
+            return false;
+        }
+        const QString id = Settings::modelName();
+        if (!LocalLlm::isDownloaded(id))
+            return LocalLlmDownloadDialog(id, this).exec() == QDialog::Accepted;
+        return true;
+    }
     if (!p.needsKey || Settings::hasApiKey(p.id))
         return true;
     bool ok = false;
     const QString key = QInputDialog::getText(this, tr("需要 API key"),
-                                              tr("翻译使用 %1，请粘贴 API key（保存在系统钥匙串，可在设置里更换服务）：").arg(p.label),
+                                              tr("翻译使用 %1，请粘贴 API key（保存在本地配置文件，可在设置里更换服务）：").arg(p.label),
                                               QLineEdit::Password, QString(), &ok)
                             .trimmed();
     if (!ok || key.isEmpty())
@@ -270,39 +598,20 @@ bool MainWindow::ensureApiKey()
     return true;
 }
 
-void MainWindow::startFile(const QString& path)
+bool MainWindow::startFile(const QString& path, bool fromQueue)
 {
     if (m_pipeline->isRunning())
-        return;
+        return false;
     const QString model = Settings::asrModel();
     Project previous = Project::load(path, model);
-    if (previous.complete && m_batch) { // 批量时处理过的直接跳过，不逐个询问
-        if (!m_queue.isEmpty())
-            QTimer::singleShot(0, this, &MainWindow::startNextInQueue);
-        else
-            m_batch = false;
-        return;
-    }
-    if (previous.complete) {
-        QMessageBox box(QMessageBox::Question, tr("已经处理过"), tr("这个视频之前已经生成过字幕。"), QMessageBox::NoButton, this);
-        QPushButton* open = box.addButton(tr("打开上次的结果"), QMessageBox::AcceptRole);
-        QPushButton* redo = box.addButton(tr("重新处理"), QMessageBox::DestructiveRole);
-        box.addButton(QMessageBox::Cancel);
-        box.setDefaultButton(open);
-        box.exec();
-        if (box.clickedButton() == open) {
-            m_currentFile = path;
-            m_workspace->openResult(previous);
-            m_pages->setCurrentWidget(m_workspace);
-            return;
-        }
-        if (box.clickedButton() != redo)
-            return;
-        Project::remove(path);
-        previous = {};
+    if (!fromQueue && previous.complete) {
+        m_currentFile = path;
+        m_workspace->openResult(previous);
+        m_pages->setCurrentWidget(m_workspace);
+        return true;
     }
     if (!ensureModel() || !ensureApiKey())
-        return;
+        return false;
     m_currentFile = path;
     PipelineOptions o;
     o.input = path;
@@ -313,8 +622,11 @@ void MainWindow::startFile(const QString& path)
     o.resumeCovered = previous.covered;
     o.resumeSegments = previous.segments;
     m_workspace->begin(path, model, previous);
-    m_pages->setCurrentWidget(m_workspace);
+    // 如果当前就在首页看队列且是多任务批量，不强行切走；单任务或正在工作台时切到工作台
+    if (!m_batch || m_pages->currentWidget() == m_workspace || m_tasks.size() <= 1)
+        m_pages->setCurrentWidget(m_workspace);
     m_pipeline->start(o);
+    return true;
 }
 
 void MainWindow::retranslate()
@@ -329,6 +641,7 @@ void MainWindow::retranslate()
 void MainWindow::openSettings()
 {
     SettingsDialog dialog(this);
+    connect(&dialog, &SettingsDialog::checkUpdateRequested, this, &MainWindow::checkUpdatesManual);
     if (dialog.exec() == QDialog::Accepted) {
         m_drop->refreshSummary();
         prepareFurigana();
@@ -338,9 +651,10 @@ void MainWindow::openSettings()
 
 void MainWindow::prepareFurigana()
 {
-    if (!Settings::furigana() || FuriganaTagger::instance().isLoaded() || m_dictDownload)
-        return;
-    if (Furigana::dictionaryReady()) {
+    if (!Dictionary::instance().isOpen() && Dictionary::isInstalled())
+        Dictionary::instance().open(Dictionary::defaultPath());
+    // 即使关闭了振假名显示，只要本地已有 IPADIC 就加载 MeCab，供查词栏分词使用
+    if (!FuriganaTagger::instance().isLoaded() && Furigana::dictionaryReady()) {
         QString error;
         if (FuriganaTagger::instance().load(Furigana::dictionaryDir(), &error))
             m_workspace->applySettings();
@@ -348,6 +662,8 @@ void MainWindow::prepareFurigana()
             qWarning("furigana: %s", qPrintable(error));
         return;
     }
+    if (!Settings::furigana() || FuriganaTagger::instance().isLoaded() || m_dictDownload)
+        return;
     // 字典只有 13 MB：后台静默下载，好了就自动显示振假名；失败下次启动再试
     m_dictDownload = new DictionaryDownloader(this);
     connect(m_dictDownload, &DictionaryDownloader::finished, this, [this](bool ok, const QString& error) {

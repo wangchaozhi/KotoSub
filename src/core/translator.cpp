@@ -1,6 +1,11 @@
 #include "translator.h"
 
+#include "dictionary.h"
+#include "localllm.h"
+
+#include <QCoreApplication>
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QDir>
 #include <QEventLoop>
 #include <QFile>
@@ -104,9 +109,30 @@ Translator::Translator(TranslatorConfig config)
         m_config.baseUrl.chop(1);
 }
 
+bool Translator::prepare(QString* error, const std::atomic_bool* cancel)
+{
+    if (m_config.localDictMode) {
+        if (!Dictionary::instance().isOpen() && Dictionary::isInstalled())
+            Dictionary::instance().open(Dictionary::defaultPath(), error);
+        if (!Dictionary::instance().isOpen()) {
+            if (error && error->isEmpty())
+                *error = tr("本地日中词典尚未安装，请在设置中下载或导入本地词典");
+            return false;
+        }
+        return true;
+    }
+    if (!m_config.localLlmModelPath.isEmpty()) {
+        QString url;
+        if (!LocalLlmServer::instance().ensureRunning(m_config.localLlmModelPath, m_config.parallel, &url, error, cancel))
+            return false;
+        m_config.baseUrl = url;
+    }
+    return true;
+}
+
 TranslateUsage Translator::usage() const
 {
-    return {m_promptTokens.load(), m_completionTokens.load(), m_requests.load(), m_cacheHits.load()};
+    return {m_promptTokens.load(), m_completionTokens.load(), m_requests.load(), m_cacheHits.load(), m_rateLimited.load()};
 }
 
 QStringList Translator::parseReply(const QString& content, int expected)
@@ -219,14 +245,74 @@ QJsonArray Translator::buildMessages(const QStringList& lines, const QStringList
     };
 }
 
-Translator::Result Translator::post(const QJsonArray& messages, double temperature, QString* content, QString* error,
-                                    const std::atomic_bool* cancel)
+namespace {
+
+// 每个线程复用一个 QNetworkAccessManager：同一服务的 HTTPS 连接保持复用，不用每个请求重新握手。
+// 线程结束时释放；程序退出时（QCoreApplication 已经没了）主线程的那个不再析构
+QNetworkAccessManager* threadNam()
 {
-    const QJsonObject body{{QStringLiteral("model"), m_config.model},
-                           {QStringLiteral("messages"), messages},
-                           {QStringLiteral("temperature"), temperature},
-                           {QStringLiteral("stream"), false},
-                           {QStringLiteral("response_format"), QJsonObject{{QStringLiteral("type"), QStringLiteral("json_object")}}}};
+    struct Holder {
+        QNetworkAccessManager* nam = nullptr;
+        ~Holder()
+        {
+            if (QCoreApplication::instance())
+                delete nam;
+        }
+    };
+    thread_local Holder holder;
+    if (!holder.nam)
+        holder.nam = new QNetworkAccessManager;
+    return holder.nam;
+}
+
+} // namespace
+
+int Translator::parseRetryAfter(const QByteArray& header, const QByteArray& body)
+{
+    bool ok = false;
+    const double seconds = header.trimmed().toDouble(&ok);
+    if (ok && seconds >= 0)
+        return int(seconds * 1000);
+    // Gemini：{"@type": "...RetryInfo", "retryDelay": "12s"}（也可能是 "1.5s"）
+    static const QRegularExpression delay(QStringLiteral("\"retryDelay\"\\s*:\\s*\"(\\d+(?:\\.\\d+)?)s\""));
+    const auto m = delay.match(QString::fromUtf8(body));
+    if (m.hasMatch())
+        return int(m.captured(1).toDouble() * 1000);
+    return -1;
+}
+
+void Translator::pauseFor(int ms)
+{
+    const qint64 until = QDateTime::currentMSecsSinceEpoch() + ms;
+    qint64 cur = m_pauseUntil.load();
+    while (cur < until && !m_pauseUntil.compare_exchange_weak(cur, until)) {
+    }
+}
+
+bool Translator::waitUntilAllowed(const std::atomic_bool* cancel)
+{
+    while (QDateTime::currentMSecsSinceEpoch() < m_pauseUntil.load()) {
+        if (cancel && cancel->load())
+            return false;
+        QThread::msleep(static_cast<unsigned long>(
+            qBound(qint64(1), m_pauseUntil.load() - QDateTime::currentMSecsSinceEpoch(), qint64(100))));
+    }
+    return !(cancel && cancel->load());
+}
+
+Translator::Result Translator::post(const QJsonArray& messages, double temperature, QString* content, QString* error,
+                                    const std::atomic_bool* cancel, bool fresh)
+{
+    QJsonObject body{{QStringLiteral("model"), m_config.model},
+                     {QStringLiteral("messages"), messages},
+                     {QStringLiteral("temperature"), temperature},
+                     {QStringLiteral("stream"), false},
+                     {QStringLiteral("response_format"), QJsonObject{{QStringLiteral("type"), QStringLiteral("json_object")}}}};
+    // 缓存键不含 reasoning_effort：推理强度只影响速度，同样的内容不必因为它重新翻译
+    const QByteArray cacheKey = QJsonDocument(body).toJson(QJsonDocument::Compact);
+    const bool withReasoning = !m_config.reasoningEffort.isEmpty() && !m_noReasoning.load();
+    if (withReasoning)
+        body.insert(QStringLiteral("reasoning_effort"), m_config.reasoningEffort);
     const QByteArray payload = QJsonDocument(body).toJson(QJsonDocument::Compact);
 
     // 缓存：同样的请求（同一服务、模型、提示词版本和内容）直接用上次的回复
@@ -235,10 +321,10 @@ Translator::Result Translator::post(const QJsonArray& messages, double temperatu
         QCryptographicHash h(QCryptographicHash::Sha1);
         h.addData(kPromptVersion);
         h.addData(m_config.baseUrl.toUtf8());
-        h.addData(payload);
+        h.addData(cacheKey);
         cacheFile = m_config.cacheDir + QLatin1Char('/') + QString::fromLatin1(h.result().toHex()) + QStringLiteral(".txt");
         QFile f(cacheFile);
-        if (f.open(QIODevice::ReadOnly)) {
+        if (!fresh && f.open(QIODevice::ReadOnly)) {
             *content = QString::fromUtf8(f.readAll());
             if (!content->isEmpty()) {
                 ++m_cacheHits;
@@ -247,13 +333,15 @@ Translator::Result Translator::post(const QJsonArray& messages, double temperatu
         }
     }
 
-    QNetworkAccessManager nam;
+    if (!waitUntilAllowed(cancel))
+        return Result::Canceled;
+
     QNetworkRequest req(QUrl(m_config.baseUrl + QStringLiteral("/chat/completions")));
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     if (!m_config.apiKey.isEmpty())
         req.setRawHeader("Authorization", "Bearer " + m_config.apiKey.toUtf8());
     req.setTransferTimeout(m_config.timeoutMs);
-    QNetworkReply* reply = nam.post(req, payload);
+    QNetworkReply* reply = threadNam()->post(req, payload);
     ++m_requests;
 
     QEventLoop loop;
@@ -264,7 +352,8 @@ Translator::Result Translator::post(const QJsonArray& messages, double temperatu
             reply->abort();
     });
     poll.start(200);
-    loop.exec();
+    if (!reply->isFinished())
+        loop.exec();
     reply->deleteLater();
 
     if (cancel && cancel->load())
@@ -273,18 +362,35 @@ Translator::Result Translator::post(const QJsonArray& messages, double temperatu
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const QByteArray data = reply->readAll();
     if (reply->error() != QNetworkReply::NoError || status >= 400) {
-        QString detail = QJsonDocument::fromJson(data).object().value(QStringLiteral("error")).toObject()
-                             .value(QStringLiteral("message")).toString();
+        // OpenAI 风格是 {"error":{...}}；Gemini 的兼容接口有时返回 [{"error":{...}}]
+        const QJsonDocument errDoc = QJsonDocument::fromJson(data);
+        const QJsonObject errObj = errDoc.isArray() ? errDoc.array().at(0).toObject() : errDoc.object();
+        QString detail = errObj.value(QStringLiteral("error")).toObject().value(QStringLiteral("message")).toString();
         if (detail.isEmpty())
             detail = QString::fromUtf8(data.left(300)).trimmed();
         *error = status > 0 ? QStringLiteral("HTTP %1 %2").arg(status).arg(detail)
                             : QStringLiteral("%1 (%2)").arg(reply->errorString(), m_config.baseUrl);
+        // 服务不认识 reasoning_effort（或这个模型不支持这个取值）：去掉它马上重发，之后都不再带
+        if (status == 400 && withReasoning && data.toLower().contains("reasoning")) {
+            m_noReasoning = true;
+            return post(messages, temperature, content, error, cancel, fresh);
+        }
+        if (status == 429) {
+            ++m_rateLimited;
+            const int wait = parseRetryAfter(reply->rawHeader("Retry-After"), data);
+            if (wait >= 0)
+                pauseFor(qMin(wait, m_config.maxRetryWaitMs));
+            return Result::RateLimited;
+        }
         if (status == 401 || status == 402 || status == 403 || status == 404)
             return Result::Fatal; // key 无效、没余额、模型名或地址写错：重试没有意义
+        if (status == 400 && (data.contains("API_KEY_INVALID") || data.contains("valid API key")
+                              || data.contains("API key not valid")))
+            return Result::Fatal; // Gemini 的 key 无效返回 400
         if (status == 0 && (reply->error() == QNetworkReply::ConnectionRefusedError
                             || reply->error() == QNetworkReply::HostNotFoundError))
             return Result::Fatal;
-        return Result::Retryable; // 429、5xx、超时
+        return Result::Retryable; // 5xx、超时
     }
     const QJsonObject obj = QJsonDocument::fromJson(data).object();
     const QJsonObject usage = obj.value(QStringLiteral("usage")).toObject();
@@ -304,6 +410,33 @@ Translator::Result Translator::post(const QJsonArray& messages, double temperatu
         }
     }
     return Result::Ok;
+}
+
+Translator::Result Translator::send(const QJsonArray& messages, double temperature, QString* content, QString* error,
+                                    const std::atomic_bool* cancel, bool fresh)
+{
+    int failures = 0, limited = 0;
+    while (true) {
+        const Result r = post(messages, temperature, content, error, cancel, fresh);
+        if (r == Result::Retryable) {
+            if (++failures > m_config.maxRetries)
+                return r;
+            const int wait = qMin(m_config.baseRetryWaitMs << (failures - 1), m_config.maxRetryWaitMs); // 1s、2s、4s
+            for (int t = 0; t < wait; t += 100) {
+                if (cancel && cancel->load())
+                    return Result::Canceled;
+                QThread::msleep(qMin(100, wait - t));
+            }
+        } else if (r == Result::RateLimited) {
+            if (++limited > m_config.maxRateLimitRetries)
+                return r;
+            // 服务端没给等待时间时自己退避；给了的话 post 已经让所有线程一起暂停
+            if (QDateTime::currentMSecsSinceEpoch() >= m_pauseUntil.load())
+                pauseFor(qMin(m_config.baseRetryWaitMs << qMin(limited - 1, 6), m_config.maxRetryWaitMs));
+        } else {
+            return r;
+        }
+    }
 }
 
 QList<QPair<QString, QString>> Translator::glossary() const
@@ -333,12 +466,7 @@ QString Translator::complete(const QJsonArray& messages, double temperature, QSt
                              bool* fatal)
 {
     QString content;
-    Result r = Result::Retryable;
-    for (int attempt = 0; attempt <= m_config.maxRetries && r == Result::Retryable; ++attempt) {
-        if (attempt > 0)
-            QThread::msleep(1000u << (attempt - 1));
-        r = post(messages, temperature, &content, error, cancel);
-    }
+    const Result r = send(messages, temperature, &content, error, cancel);
     if (fatal)
         *fatal = r == Result::Fatal;
     return r == Result::Ok ? content : QString();
@@ -399,6 +527,8 @@ QList<int> Translator::applyAsrFixes(QList<Segment>* segments, const QList<QPair
 QList<QPair<QString, QString>> Translator::extractTerms(const QList<Segment>& lines, const std::atomic_bool* cancel,
                                                         QString* error, QList<QPair<QString, QString>>* asr)
 {
+    if (m_config.localDictMode)
+        return {};
     QList<QPair<QString, QString>> found;
     for (int first = 0; first < lines.size(); first += kTermsChunk) {
         if (cancel && cancel->load())
@@ -439,20 +569,16 @@ Translator::Result Translator::translateBatch(const QStringList& lines, const QS
                                               const std::atomic_bool* cancel)
 {
     const QJsonArray messages = buildMessages(lines, before, after);
-    for (int attempt = 0; attempt <= m_config.maxRetries; ++attempt) {
-        if (attempt > 0)
-            QThread::msleep(1000u << (attempt - 1)); // 1s、2s、4s
+    // 条数对不上多半是偶然的：先整批重来一次（不读缓存），还不行再交给调用方拆开
+    for (int attempt = 0; attempt < 2; ++attempt) {
         QString content;
-        const Result r = post(messages, 0.3, &content, error, cancel);
-        if (r == Result::Fatal || r == Result::Canceled)
+        const Result r = send(messages, 0.3, &content, error, cancel, attempt > 0);
+        if (r != Result::Ok)
             return r;
-        if (r == Result::Retryable)
-            continue;
         *out = parseReply(content, int(lines.size()));
         if (!out->isEmpty())
             return Result::Ok;
         *error = QObject::tr("译文条数与原文不一致");
-        return Result::Retryable; // 交给调用方拆成单条重试
     }
     return Result::Retryable;
 }
@@ -462,50 +588,112 @@ QString Translator::finish(const QString& zh) const
     return m_config.subtitleStyle ? applySubtitleStyle(zh) : zh.trimmed();
 }
 
+void Translator::solveRange(const QStringList& all, int offset, int lo, int hi, BatchOutcome* o, Result* stop,
+                            const std::atomic_bool* cancel)
+{
+    if (*stop != Result::Ok || lo >= hi)
+        return;
+    const int ctx = m_config.contextLines;
+    const int a = offset + lo, b = offset + hi;
+    const int from = qMax(0, a - ctx);
+    const QStringList lines = all.mid(a, hi - lo);
+    QStringList zh;
+    QString err;
+    const Result r = translateBatch(lines, all.mid(from, a - from), all.mid(b, ctx), &zh, &err, cancel);
+    if (r == Result::Fatal || r == Result::Canceled || r == Result::RateLimited) {
+        // 被限速时不再拆分：拆开只会发更多请求。这几行留空，之后可以一键补译
+        *stop = r;
+        o->error = err;
+        return;
+    }
+    if (r == Result::Ok) {
+        QList<int> bad;
+        for (int k = 0; k < lines.size(); ++k) {
+            Segment probe;
+            probe.ja = lines[k];
+            probe.zh = finish(zh[k]);
+            if (needsTranslation(probe)) { // 空译文，或者模型原样返回了日文
+                o->zh[lo + k].clear();
+                bad << lo + k;
+            } else {
+                o->zh[lo + k] = probe.zh;
+            }
+        }
+        if (bad.isEmpty())
+            return;
+        if (hi - lo == 1) {
+            o->error = tr("模型对“%1”返回了空译文").arg(lines.first());
+            return;
+        }
+        if (bad.size() < hi - lo) { // 只重译没翻出来的几段（连续的合成一批）
+            for (int i = 0; i < bad.size();) {
+                int j = i + 1;
+                while (j < bad.size() && bad[j] == bad[j - 1] + 1)
+                    ++j;
+                solveRange(all, offset, bad[i], bad[j - 1] + 1, o, stop, cancel);
+                i = j;
+            }
+            return;
+        }
+        err = tr("模型没有翻译这一批");
+    }
+    if (hi - lo == 1) {
+        o->error = err;
+        return;
+    }
+    // 对半拆开重试；尽量在句末切，同一句话留在同一半里
+    int mid = (lo + hi) / 2;
+    for (int d = 0; d <= (hi - lo) / 4; ++d) {
+        if (mid - d > lo && endsSentence(all[offset + mid - d - 1])) {
+            mid -= d;
+            break;
+        }
+        if (mid + d < hi && endsSentence(all[offset + mid + d - 1])) {
+            mid += d;
+            break;
+        }
+    }
+    solveRange(all, offset, lo, mid, o, stop, cancel);
+    solveRange(all, offset, mid, hi, o, stop, cancel);
+}
+
 Translator::BatchOutcome Translator::translateLines(const QStringList& lines, const QStringList& before,
                                                    const QStringList& after, const std::atomic_bool* cancel)
 {
     BatchOutcome o;
     o.zh = QStringList(lines.size(), QString());
-    QString err;
-    QStringList zh;
-    Result r = translateBatch(lines, before, after, &zh, &err, cancel);
-    if (r == Result::Ok) {
-        for (int k = 0; k < lines.size(); ++k)
-            o.zh[k] = finish(zh[k]);
-    }
-    // 逐条补译：整批失败的行，以及模型返回空字符串的行；前后文从这一批及其上下文里取
-    const QStringList all = before + lines + after;
-    const int ctx = m_config.contextLines;
-    for (int k = 0; k < lines.size() && r != Result::Fatal && r != Result::Canceled; ++k) {
-        Segment probe;
-        probe.ja = lines[k];
-        probe.zh = o.zh[k];
-        if (!needsTranslation(probe))
-            continue;
-        o.zh[k].clear(); // 模型原样返回了日文：当作没翻出来，下面单条重试
-        const int i = int(before.size()) + k;
-        const int from = qMax(0, i - ctx);
-        QStringList one;
-        r = translateBatch({lines[k]}, all.mid(from, i - from), all.mid(i + 1, ctx), &one, &err, cancel);
-        if (r == Result::Ok && !finish(one.first()).isEmpty()) {
-            o.zh[k] = finish(one.first());
-        } else {
-            if (r == Result::Ok)
-                err = tr("模型对“%1”返回了空译文").arg(lines[k]);
+    if (m_config.localDictMode) {
+        QString err;
+        if (!prepare(&err, cancel)) {
+            o.fatal = true;
             o.error = err;
+            return o;
         }
+        const auto gloss = glossary();
+        for (int k = 0; k < lines.size(); ++k) {
+            if (cancel && cancel->load()) {
+                o.canceled = true;
+                return o;
+            }
+            o.zh[k] = finish(Dictionary::instance().translateSentence(lines[k], gloss));
+        }
+        return o;
     }
-    o.fatal = r == Result::Fatal;
-    o.canceled = r == Result::Canceled;
-    if (o.fatal)
-        o.error = err;
+    Result stop = Result::Ok;
+    solveRange(before + lines + after, int(before.size()), 0, int(lines.size()), &o, &stop, cancel);
+    o.fatal = stop == Result::Fatal;
+    o.canceled = stop == Result::Canceled;
+    if (stop == Result::RateLimited)
+        o.error = tr("翻译服务限速（请求太频繁），有 %1 行没有翻译：可以稍后补译，或在设置里调低同时请求数")
+                      .arg(std::count(o.zh.cbegin(), o.zh.cend(), QString()));
     return o;
 }
 
 ReviewOutcome Translator::review(QList<Segment>* segments, const std::atomic_bool* cancel)
 {
     ReviewOutcome out;
+    if (m_config.localDictMode)
+        return out;
     // 第一步：整片统一专有名词（长视频分几次，前面定下的带到后面），之后各段校对都用这份术语表
     const QList<QPair<QString, QString>> before = terms();
     extractTerms(*segments, cancel, &out.error, &out.asr);
@@ -589,6 +777,12 @@ TranslateOutcome Translator::translate(QList<Segment>* segments, const std::func
                                        const std::atomic_bool* cancel)
 {
     TranslateOutcome outcome;
+    QString prepErr;
+    if (!prepare(&prepErr, cancel)) {
+        outcome.fatal = classifyError(prepErr);
+        outcome.lastError = prepErr;
+        return outcome;
+    }
     QList<int> todo;
     for (int i = 0; i < segments->size(); ++i) {
         if (needsTranslation((*segments)[i]))

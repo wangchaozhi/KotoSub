@@ -69,37 +69,67 @@ void ModelManager::download(const QString& id)
     const QUrl url(kWhisperBase + find(id).fileName);
     const QString target = modelPath(id);
     QDir().mkpath(modelsDir());
-    m_file.setFileName(target + QStringLiteral(".part"));
-    if (!m_file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        emit finished(false, tr("无法写入 %1：%2").arg(m_file.fileName(), m_file.errorString()));
-        return;
-    }
+    const QString partPath = target + QStringLiteral(".part");
+    m_file.setFileName(partPath);
+    m_resumeOffset = QFileInfo::exists(partPath) ? QFileInfo(partPath).size() : 0;
+    m_opened = false;
     m_timer.start();
+
     QNetworkRequest req(url);
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    if (m_resumeOffset > 0)
+        req.setRawHeader("Range", "bytes=" + QByteArray::number(m_resumeOffset) + "-");
     m_reply = m_nam->get(req);
-    connect(m_reply, &QNetworkReply::readyRead, this, [this] { m_file.write(m_reply->readAll()); });
-    connect(m_reply, &QNetworkReply::downloadProgress, this, [this](qint64 received, qint64 total) {
-        const double secs = m_timer.elapsed() / 1000.0;
-        emit progress(received, total, secs > 0 ? received / secs : 0);
+
+    auto ensureOpened = [this]() -> bool {
+        if (m_opened)
+            return true;
+        const int status = m_reply ? m_reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() : 0;
+        if (status == 206 && m_resumeOffset > 0) {
+            m_opened = m_file.open(QIODevice::WriteOnly | QIODevice::Append);
+        } else {
+            m_resumeOffset = 0;
+            m_opened = m_file.open(QIODevice::WriteOnly | QIODevice::Truncate);
+        }
+        return m_opened;
+    };
+
+    connect(m_reply, &QNetworkReply::readyRead, this, [this, ensureOpened] {
+        const int status = m_reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (status >= 400)
+            return;
+        if (ensureOpened())
+            m_file.write(m_reply->readAll());
     });
-    connect(m_reply, &QNetworkReply::finished, this, [this, target] {
+    connect(m_reply, &QNetworkReply::downloadProgress, this, [this](qint64 received, qint64 total) {
+        const int status = m_reply ? m_reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() : 0;
+        const qint64 base = (status == 206) ? m_resumeOffset : 0;
+        const double secs = m_timer.elapsed() / 1000.0;
+        emit progress(base + received, total > 0 ? base + total : 0, secs > 0 ? received / secs : 0);
+    });
+    connect(m_reply, &QNetworkReply::finished, this, [this, target, partPath, ensureOpened] {
         QNetworkReply* reply = m_reply;
         m_reply = nullptr;
         reply->deleteLater();
-        m_file.write(reply->readAll());
-        m_file.close();
-        if (m_canceled || reply->error() != QNetworkReply::NoError) {
-            m_file.remove();
-            emit finished(false, m_canceled ? QString() : tr("模型下载失败：%1").arg(reply->errorString()));
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (!m_canceled && reply->error() == QNetworkReply::NoError && status < 400) {
+            if (ensureOpened())
+                m_file.write(reply->readAll());
+            m_file.close();
+            QFile::remove(target);
+            if (!m_file.rename(target)) {
+                emit finished(false, tr("无法保存模型文件：%1").arg(target));
+                return;
+            }
+            emit finished(true, QString());
             return;
         }
-        QFile::remove(target);
-        if (!m_file.rename(target)) {
-            emit finished(false, tr("无法保存模型文件：%1").arg(target));
-            return;
-        }
-        emit finished(true, QString());
+        if (m_file.isOpen())
+            m_file.close();
+        // 416 说明本地 .part 已过期或越界，删掉以便下次重下；取消或网络中断则保留 .part 支持续传
+        if (status == 416)
+            QFile::remove(partPath);
+        emit finished(false, m_canceled ? QString() : tr("模型下载失败：%1").arg(reply->errorString()));
     });
 }
 

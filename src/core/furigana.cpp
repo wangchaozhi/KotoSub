@@ -233,6 +233,34 @@ QList<RubyPart> FuriganaTagger::annotate(const QString& text)
     return parts;
 }
 
+QList<Morpheme> FuriganaTagger::tokenize(const QString& text)
+{
+    QMutexLocker lock(&m_mutex);
+    if (!m_tagger || text.isEmpty())
+        return {};
+    const QByteArray utf8 = text.toUtf8();
+    QList<Morpheme> out;
+    int offset = 0;
+    for (const MeCab::Node* n = m_tagger->parseToNode(utf8.constData(), utf8.size()); n; n = n->next) {
+        if (n->stat == MECAB_BOS_NODE || n->stat == MECAB_EOS_NODE)
+            continue;
+        const QString space = QString::fromUtf8(n->surface - (n->rlength - n->length), int(n->rlength - n->length));
+        offset += int(space.size());
+        const QString surface = QString::fromUtf8(n->surface, int(n->length));
+        const QStringList f = QString::fromUtf8(n->feature).split(QLatin1Char(','));
+        Morpheme m;
+        m.surface = surface;
+        m.pos = f.size() > 0 && f[0] != QLatin1String("*") ? f[0] : QString();
+        m.base = f.size() > 6 && f[6] != QLatin1String("*") ? f[6] : surface;
+        m.reading = f.size() > 7 && f[7] != QLatin1String("*") ? normalizeReading(f[7]) : QString();
+        m.start = offset;
+        m.length = int(surface.size());
+        offset += m.length;
+        out.append(std::move(m));
+    }
+    return out;
+}
+
 DictionaryDownloader::DictionaryDownloader(QObject* parent)
     : QObject(parent)
     , m_nam(new QNetworkAccessManager(this))

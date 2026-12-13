@@ -22,6 +22,16 @@ struct RubyPart {
     QString ruby; // 平假名读音，只标在汉字上
 };
 
+// MeCab 分词结果（用于点词查词典：含词典原型和词性）
+struct Morpheme {
+    QString surface; // 句中写法
+    QString base;    // 词典原型（如 食べ → 食べる）；没有时等于 surface
+    QString reading; // 平假名读音
+    QString pos;     // 词性（名詞 / 動詞 / 形容詞 / 助詞 / 記号 等）
+    int start = 0;   // 在原句中的字符偏移
+    int length = 0;
+};
+
 namespace Furigana {
 
 QString katakanaToHiragana(const QString& text);
@@ -49,6 +59,8 @@ public:
     bool load(const QString& dicDir, QString* error); // 已加载则什么都不做
     bool isLoaded() const;
     QList<RubyPart> annotate(const QString& text);
+    // 分词并还原词典原型（线程安全）；未加载时返回空列表
+    QList<Morpheme> tokenize(const QString& text);
 
 private:
     FuriganaTagger() = default;

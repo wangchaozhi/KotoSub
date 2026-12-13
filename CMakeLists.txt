@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 # 发布构建由 CI 根据 tag（v1.2.3）传入版本号
-set(JIMAKU_VERSION "0.1.3" CACHE STRING "Application version")
+set(JIMAKU_VERSION "0.2.0" CACHE STRING "Application version")
 if(NOT JIMAKU_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
     message(FATAL_ERROR "JIMAKU_VERSION must look like 1.2.3, got '${JIMAKU_VERSION}'")
 endif()
@@ -9,12 +9,12 @@ endif()
 # Qt 6.12 需要 macOS 14；必须在 project() 之前设置
 set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "Minimum macOS version")
 
-project(Jimaku VERSION ${JIMAKU_VERSION} LANGUAGES C CXX)
+project(KotoSub VERSION ${JIMAKU_VERSION} LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-find_package(Qt6 6.7 REQUIRED COMPONENTS Widgets Network Multimedia MultimediaWidgets)
+find_package(Qt6 6.7 REQUIRED COMPONENTS Widgets Network Multimedia MultimediaWidgets Sql)
 qt_standard_project_setup()
 
 if(MSVC)
@@ -47,21 +47,12 @@ FetchContent_Declare(whisper
     GIT_TAG v1.9.5
     GIT_SHALLOW TRUE)
 
-# qtkeychain：API key 存 macOS 钥匙串 / Windows 凭据管理器，不写进配置文件
-set(BUILD_WITH_QT6 ON CACHE BOOL "" FORCE)
-set(BUILD_TRANSLATIONS OFF CACHE BOOL "" FORCE)
-set(BUILD_TEST_APPLICATION OFF CACHE BOOL "" FORCE)
-FetchContent_Declare(qtkeychain
-    GIT_REPOSITORY https://github.com/frankosterfeld/qtkeychain.git
-    GIT_TAG 0.15.0
-    GIT_SHALLOW TRUE)
-
-# MeCab：日文分词和读音（振假名用）。仓库是 autotools 的，这里只编运行库；源码里还有 register，用 C++14
+# MeCab：日文分词和读音（振假名与查词用）。仓库是 autotools 的，这里只编运行库；源码里还有 register，用 C++14
 FetchContent_Declare(mecab
     GIT_REPOSITORY https://github.com/taku910/mecab.git
     GIT_TAG 61b90ba6e669dc2d7d533d4a80d206f3b31d52b1)
 
-FetchContent_MakeAvailable(whisper qtkeychain mecab)
+FetchContent_MakeAvailable(whisper mecab)
 
 set(MECAB_SRC ${mecab_SOURCE_DIR}/mecab/src)
 # 上游还在继承 std::binary_function（C++17 起已删除，新版 MSVC 没有）：去掉这个没用的基类（可重复执行）
@@ -100,6 +91,8 @@ add_library(jimaku_core STATIC
     src/core/subtitlereader.h src/core/subtitlereader.cpp
     src/core/segmentedit.h src/core/segmentedit.cpp
     src/core/furigana.h src/core/furigana.cpp
+    src/core/dictionary.h src/core/dictionary.cpp
+    src/core/localllm.h src/core/localllm.cpp
     src/core/burner.h src/core/burner.cpp
     src/core/modelmanager.h src/core/modelmanager.cpp
     src/core/settings.h src/core/settings.cpp
@@ -108,7 +101,7 @@ add_library(jimaku_core STATIC
     src/core/project.h src/core/project.cpp
     src/core/sleepguard.h src/core/sleepguard.cpp)
 target_include_directories(jimaku_core PUBLIC src)
-target_link_libraries(jimaku_core PUBLIC Qt6::Core Qt6::Network whisper qt6keychain PRIVATE mecab)
+target_link_libraries(jimaku_core PUBLIC Qt6::Core Qt6::Network Qt6::Sql whisper PRIVATE mecab)
 if(APPLE)
     target_link_libraries(jimaku_core PUBLIC "-framework IOKit" "-framework CoreFoundation") # 处理时阻止睡眠
 endif()
@@ -124,27 +117,28 @@ set(APP_SOURCES
     src/ui/timeline.h src/ui/timeline.cpp
     src/ui/subtitlemodel.h src/ui/subtitlemodel.cpp
     src/ui/settingsdialog.h src/ui/settingsdialog.cpp
+    src/ui/dictpopup.h src/ui/dictpopup.cpp
     src/ui/modeldownloaddialog.h src/ui/modeldownloaddialog.cpp
     src/ui/updatechecker.h src/ui/updatechecker.cpp)
 
-# 图标：resources/icons/jimaku.svg 生成的 .icns / .ico / png（生成结果已提交）
+# 图标：resources/icons/kotosub.svg 生成的 .icns / .ico / png
 if(WIN32)
-    set(APP_ICON_SOURCES resources/icons/jimaku.rc)
-    set_source_files_properties(resources/icons/jimaku.rc PROPERTIES
-        OBJECT_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/resources/icons/jimaku.ico)
+    set(APP_ICON_SOURCES resources/icons/kotosub.rc)
+    set_source_files_properties(resources/icons/kotosub.rc PROPERTIES
+        OBJECT_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/resources/icons/kotosub.ico)
 elseif(APPLE)
-    set(APP_ICON_SOURCES resources/icons/jimaku.icns)
-    set_source_files_properties(resources/icons/jimaku.icns PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+    set(APP_ICON_SOURCES resources/icons/kotosub.icns)
+    set_source_files_properties(resources/icons/kotosub.icns PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
 endif()
 
-qt_add_executable(Jimaku WIN32 MACOSX_BUNDLE ${APP_SOURCES} ${APP_ICON_SOURCES})
-qt_add_resources(Jimaku "icons" PREFIX "/" FILES resources/icons/jimaku-256.png)
-target_compile_definitions(Jimaku PRIVATE APP_VERSION="${PROJECT_VERSION}")
-target_link_libraries(Jimaku PRIVATE Qt6::Widgets Qt6::Multimedia Qt6::MultimediaWidgets jimaku_core)
-set_target_properties(Jimaku PROPERTIES
-    MACOSX_BUNDLE_BUNDLE_NAME Jimaku
-    MACOSX_BUNDLE_GUI_IDENTIFIER io.github.wangchaozhi.jimaku
-    MACOSX_BUNDLE_ICON_FILE jimaku.icns
+qt_add_executable(KotoSub WIN32 MACOSX_BUNDLE ${APP_SOURCES} ${APP_ICON_SOURCES})
+qt_add_resources(KotoSub "icons" PREFIX "/" FILES resources/icons/kotosub-256.png)
+target_compile_definitions(KotoSub PRIVATE APP_VERSION="${PROJECT_VERSION}")
+target_link_libraries(KotoSub PRIVATE Qt6::Widgets Qt6::Multimedia Qt6::MultimediaWidgets jimaku_core)
+set_target_properties(KotoSub PROPERTIES
+    MACOSX_BUNDLE_BUNDLE_NAME KotoSub
+    MACOSX_BUNDLE_GUI_IDENTIFIER io.github.wangchaozhi.kotosub
+    MACOSX_BUNDLE_ICON_FILE kotosub.icns
     MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION}
     MACOSX_BUNDLE_SHORT_VERSION_STRING ${PROJECT_VERSION})
 
@@ -154,8 +148,8 @@ if(WIN32 AND JIMAKU_CUDA)
     file(GLOB _cuda_dlls "${CUDAToolkit_BIN_DIR}/cudart64_*.dll" "${CUDAToolkit_BIN_DIR}/cublas64_*.dll"
                          "${CUDAToolkit_BIN_DIR}/cublasLt64_*.dll")
     if(_cuda_dlls)
-        add_custom_command(TARGET Jimaku POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_cuda_dlls} "$<TARGET_FILE_DIR:Jimaku>"
+        add_custom_command(TARGET KotoSub POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_cuda_dlls} "$<TARGET_FILE_DIR:KotoSub>"
             VERBATIM)
     endif()
 endif()
@@ -189,8 +183,8 @@ if(APPLE)
             message(STATUS "Jimaku: \"${_identityName}\" has no Team ID, so macOS will still ask for keychain access "
                            "after each rebuild. Use an Apple Development certificate (Xcode > Settings > Accounts) to avoid it.")
         endif()
-        add_custom_command(TARGET Jimaku POST_BUILD
-            COMMAND codesign --force --sign "${_identity}" "$<TARGET_BUNDLE_DIR:Jimaku>"
+        add_custom_command(TARGET KotoSub POST_BUILD
+            COMMAND codesign --force --sign "${_identity}" "$<TARGET_BUNDLE_DIR:KotoSub>"
             VERBATIM)
     endif()
 endif()
@@ -199,7 +193,7 @@ endif()
 option(JIMAKU_BUILD_TESTS "Build unit tests" ON)
 if(JIMAKU_BUILD_TESTS)
     enable_testing()
-    foreach(name segmenter segmentedit subtitlewriter subtitlereader translator errors transcriber coverage furigana)
+    foreach(name segmenter segmentedit subtitlewriter subtitlereader translator errors transcriber coverage furigana dictionary)
         qt_add_executable(${name}_test tests/${name}_test.cpp)
         target_link_libraries(${name}_test PRIVATE jimaku_core)
         add_test(NAME ${name} COMMAND ${name}_test)

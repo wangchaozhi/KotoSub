@@ -14,7 +14,7 @@ public:
     void check(bool quiet);
 
 signals:
-    void updateAvailable(const QString& version, const QString& url);
+    void updateAvailable(const QString& version, const QString& url, const QString& notes);
     void upToDate();
     void failed(const QString& error);
 

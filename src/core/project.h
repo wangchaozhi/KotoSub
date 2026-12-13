@@ -6,6 +6,20 @@
 #include <QDateTime>
 #include <QString>
 
+// 历史记录摘要（首页列表用，比加载全部词级时间戳轻量）
+struct ProjectSummary {
+    QString projectFile;   // projects/*.json 的路径
+    QString video;         // 视频绝对路径
+    QString model;         // 识别模型
+    double duration = 0;
+    double coveredSeconds = 0;
+    int segmentCount = 0;
+    bool complete = false;
+    bool videoExists = false;
+    QDateTime createdAt;   // 任务首次创建时间
+    QDateTime updatedAt;   // 项目文件最后保存时间
+};
+
 // 每个视频的处理进度和字幕（含手工修改）自动保存在 AppDataLocation/projects 里。
 // 中途退出、崩溃后再次打开同一个视频，从中断处继续；处理完的直接打开结果
 struct Project {
@@ -24,7 +38,10 @@ struct Project {
     static Project load(const QString& video, const QString& model);
     bool save(QString* error = nullptr) const;
     static void remove(const QString& video);
+    static void removeFile(const QString& projectFile);
 
+    static QString projectsDir();
+    static QList<ProjectSummary> listAll();       // 按最近修改时间倒序
     static QString fileFor(const QString& video); // 便于测试和排查
 };
 

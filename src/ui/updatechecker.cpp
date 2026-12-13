@@ -3,6 +3,7 @@
 #include "core/version.h"
 
 #include <QDateTime>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QNetworkAccessManager>
@@ -49,9 +50,28 @@ void UpdateChecker::check(bool quiet)
         }
         const QJsonObject o = QJsonDocument::fromJson(reply->readAll()).object();
         const QString tag = o.value(QStringLiteral("tag_name")).toString();
-        if (!tag.isEmpty() && compareVersions(QStringLiteral(APP_VERSION), tag) < 0)
-            emit updateAvailable(tag, o.value(QStringLiteral("html_url")).toString());
-        else if (!quiet)
+        if (!tag.isEmpty() && compareVersions(QStringLiteral(APP_VERSION), tag) < 0) {
+            QString downloadUrl = o.value(QStringLiteral("html_url")).toString();
+            // 优先匹配当前平台的安装包直链，找不到时回退到 Release 页面
+            for (const QJsonValue& v : o.value(QStringLiteral("assets")).toArray()) {
+                const QJsonObject a = v.toObject();
+                const QString name = a.value(QStringLiteral("name")).toString().toLower();
+#ifdef Q_OS_MACOS
+                const bool match = name.contains(QStringLiteral("macos"))
+                                   && (name.endsWith(QStringLiteral(".dmg")) || name.endsWith(QStringLiteral(".zip")));
+#elif defined(Q_OS_WIN)
+                const bool match = name.contains(QStringLiteral("windows")) && name.endsWith(QStringLiteral(".zip"));
+#else
+                const bool match = false;
+#endif
+                if (match && !a.value(QStringLiteral("browser_download_url")).toString().isEmpty()) {
+                    downloadUrl = a.value(QStringLiteral("browser_download_url")).toString();
+                    break;
+                }
+            }
+            const QString notes = o.value(QStringLiteral("body")).toString().trimmed();
+            emit updateAvailable(tag, downloadUrl, notes);
+        } else if (!quiet)
             emit upToDate();
     });
 }

@@ -21,10 +21,17 @@ struct TranslatorConfig {
     bool subtitleStyle = true;     // 字幕风格：句末不加标点，句中逗号换成空格，译文尽量短
     bool translateLyrics = false;  // 英文歌词、口号也翻译（默认保留原文）
     QString cacheDir;              // 非空时缓存请求结果：同一个视频重新处理不再重复花钱
-    int batchSize = 20;   // 边识别边翻译时用更小的批（见 Pipeline）
+    QString reasoningEffort;       // 非空时随请求发送 reasoning_effort（如 low）；服务不支持时自动去掉
+    bool localDictMode = false;    // 本地词典直译（离线草稿，不调网络接口）
+    QString localLlmModelPath;     // 非空时自动启动本地 llama-server 加载该 GGUF 模型
+    int batchSize = 25;   // 每批行数；边识别边翻译时第一批用 firstBatchSize，字幕更快出现译文
+    int firstBatchSize = 10;
     int contextLines = 3; // 每批前后各附几句原文帮助理解（不翻译）
     int parallel = 4;     // 同时进行的请求数
-    int maxRetries = 3;
+    int maxRetries = 3;          // 网络错误、5xx 的重试次数
+    int maxRateLimitRetries = 6; // 被限速（429）时的重试次数：按服务端给的等待时间等，不拆批
+    int maxRetryWaitMs = 60000;  // 单次等待的上限
+    int baseRetryWaitMs = 1000;  // 指数退避的起点：1s、2s、4s…（测试里调小）
     int timeoutMs = 120000;
 };
 
@@ -49,12 +56,16 @@ struct TranslateUsage {
     qint64 completionTokens = 0;
     int requests = 0;   // 实际发出的请求
     int cacheHits = 0;  // 命中缓存、没有发请求的次数
+    int rateLimited = 0; // 被限速（429）的次数
 };
 
 class Translator {
     Q_DECLARE_TR_FUNCTIONS(Translator)
 public:
     explicit Translator(TranslatorConfig config);
+
+    // 准备翻译环境（本地词典打开数据库 / 本地 GGUF 启动 llama-server）；云端服务直接返回 true
+    bool prepare(QString* error, const std::atomic_bool* cancel = nullptr);
 
     // 只翻译 zh 为空的行；progress 参数 0..1
     TranslateOutcome translate(QList<Segment>* segments, const std::function<void(double)>& progress,
@@ -123,11 +134,27 @@ public:
     QJsonArray buildMessages(const QStringList& lines, const QStringList& before, const QStringList& after) const;
 
 private:
-    enum class Result { Ok, Retryable, Fatal, Canceled };
+    // RateLimited：429，按 Retry-After 等待后重试；重试完仍被限速就保留未翻译状态，不拆成更多请求
+    enum class Result { Ok, Retryable, RateLimited, Fatal, Canceled };
+    // 发一次请求；fresh = 不读缓存（上次的回复不可用时）
     Result post(const QJsonArray& messages, double temperature, QString* content, QString* error,
-                const std::atomic_bool* cancel);
+                const std::atomic_bool* cancel, bool fresh = false);
+    // 带重试的 post：网络错误、5xx 指数退避；429 按服务端要求等待（所有线程一起暂停）
+    Result send(const QJsonArray& messages, double temperature, QString* content, QString* error,
+                const std::atomic_bool* cancel, bool fresh = false);
+    void pauseFor(int ms);                                   // 被限速：所有线程在这之前都不发新请求
+    bool waitUntilAllowed(const std::atomic_bool* cancel);  // 等到暂停结束；被取消返回 false
+    // 翻译 lines[lo, hi)，失败时对半拆开重试（而不是一下拆成单行）
+    void solveRange(const QStringList& all, int offset, int lo, int hi, BatchOutcome* o, Result* stop,
+                    const std::atomic_bool* cancel);
     Result translateBatch(const QStringList& lines, const QStringList& before, const QStringList& after,
                           QStringList* out, QString* error, const std::atomic_bool* cancel);
+
+public:
+    // 从 429 回复里取等待时间（毫秒）：Retry-After 头（秒），或 Gemini 的 "retryDelay": "12s"；没有返回 -1
+    static int parseRetryAfter(const QByteArray& header, const QByteArray& body);
+
+private:
     QString finish(const QString& zh) const; // 套用字幕风格
     QList<QPair<QString, QString>> glossary() const; // 用户术语表 + 提取出来的术语
     QString complete(const QJsonArray& messages, double temperature, QString* error, const std::atomic_bool* cancel,
@@ -138,6 +165,9 @@ private:
     std::atomic<qint64> m_completionTokens{0};
     std::atomic_int m_requests{0};
     std::atomic_int m_cacheHits{0};
+    std::atomic_int m_rateLimited{0};
+    std::atomic<qint64> m_pauseUntil{0};      // QDateTime::currentMSecsSinceEpoch；被限速后在此之前不发请求
+    std::atomic_bool m_noReasoning{false};    // 服务不支持 reasoning_effort：之后不再发送
     mutable QMutex m_termsMutex;
     QList<QPair<QString, QString>> m_terms; // 运行中提取的术语
 };

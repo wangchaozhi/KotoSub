@@ -7,14 +7,16 @@
 
 // 翻译服务预设（都是 OpenAI 兼容接口）
 struct TranslateProvider {
-    QString id;        // deepseek / openai / ollama / custom
+    QString id;        // deepseek / openai / gemini / local / dict / ollama / custom
     QString label;
     QString baseUrl;
     QString model;
     bool needsKey;
+    int parallel = 4;          // 默认同时请求数
+    QString reasoningEffort;   // 默认推理强度（空 = 不发送，用模型自己的默认值）
 };
 
-// 用户设置：普通选项存 QSettings；API key 只存系统钥匙串（macOS 钥匙串 / Windows 凭据管理器）
+// 用户设置：普通选项存 QSettings；API key 存本地配置文件 AppDataLocation/keys.json（仅当前用户可读）
 namespace Settings {
 
 const QList<TranslateProvider>& providers();
@@ -26,6 +28,10 @@ QString baseUrl();   // 当前服务的接口地址（用户改过就用改过�
 void setBaseUrl(const QString& url);
 QString modelName();
 void setModelName(const QString& model);
+int parallel();                    // 当前服务的同时请求数（1～16）
+void setParallel(int n);
+QString reasoningEffort();         // 当前服务的推理强度：空 / minimal / low / none
+void setReasoningEffort(const QString& effort);
 
 QString asrModel();
 void setAsrModel(const QString& id);
@@ -56,7 +62,13 @@ QString glossaryText();
 void setGlossaryText(const QString& text);
 QList<QPair<QString, QString>> parseGlossary(const QString& text);
 
-// 钥匙串读写（同步，内部跑事件循环）。环境变量 JIMAKU_API_KEY 优先，方便命令行和测试
+bool closeToTray();
+void setCloseToTray(bool on);
+bool autoStart();
+bool setAutoStart(bool on, QString* error = nullptr);
+
+// 本地密钥文件读写（AppDataLocation/keys.json）。环境变量 KOTOSUB_API_KEY / JIMAKU_API_KEY 优先，方便命令行和测试
+QString keysFilePath();
 QString apiKey(const QString& providerId);
 bool setApiKey(const QString& providerId, const QString& key, QString* error);
 bool hasApiKey(const QString& providerId);

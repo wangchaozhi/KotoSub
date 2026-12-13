@@ -50,11 +50,15 @@ Segment fromJson(const QJsonObject& o)
 
 } // namespace
 
+QString Project::projectsDir()
+{
+    return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/projects");
+}
+
 QString Project::fileFor(const QString& video)
 {
     const QByteArray key = QCryptographicHash::hash(QFileInfo(video).absoluteFilePath().toUtf8(), QCryptographicHash::Sha1).toHex();
-    return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/projects/")
-           + QString::fromLatin1(key) + QStringLiteral(".json");
+    return projectsDir() + QLatin1Char('/') + QString::fromLatin1(key) + QStringLiteral(".json");
 }
 
 Project Project::load(const QString& video, const QString& model)
@@ -117,9 +121,20 @@ bool Project::save(QString* error) const
     for (const Segment& s : segments)
         segs.append(toJson(s));
     const QFileInfo fi(video);
+    // 保留首次创建时间（已存在项目文件时沿用里面的 createdAt，否则用当前时间）
+    QDateTime createdAt = QDateTime::currentDateTime();
+    if (QFile existing(path); existing.open(QIODevice::ReadOnly)) {
+        const QDateTime old = QDateTime::fromString(
+            QJsonDocument::fromJson(existing.readAll()).object().value(QStringLiteral("createdAt")).toString(), Qt::ISODate);
+        if (old.isValid())
+            createdAt = old;
+        else if (const QDateTime birth = QFileInfo(path).birthTime(); birth.isValid())
+            createdAt = birth;
+    }
     const QJsonObject o{{QStringLiteral("video"), fi.absoluteFilePath()},
                         {QStringLiteral("size"), fi.size()},
                         {QStringLiteral("modified"), fi.lastModified().toString(Qt::ISODateWithMs)},
+                        {QStringLiteral("createdAt"), createdAt.toString(Qt::ISODate)},
                         {QStringLiteral("model"), model},
                         {QStringLiteral("duration"), duration},
                         {QStringLiteral("complete"), complete},
@@ -137,4 +152,45 @@ bool Project::save(QString* error) const
 void Project::remove(const QString& video)
 {
     QFile::remove(fileFor(video));
+}
+
+void Project::removeFile(const QString& projectFile)
+{
+    QFile::remove(projectFile);
+}
+
+QList<ProjectSummary> Project::listAll()
+{
+    QList<ProjectSummary> out;
+    const QDir dir(projectsDir());
+    if (!dir.exists())
+        return out;
+    for (const QFileInfo& fi : dir.entryInfoList({QStringLiteral("*.json")}, QDir::Files, QDir::Time)) {
+        QFile f(fi.absoluteFilePath());
+        if (!f.open(QIODevice::ReadOnly))
+            continue;
+        const QJsonObject o = QJsonDocument::fromJson(f.readAll()).object();
+        const QString video = o.value(QStringLiteral("video")).toString();
+        if (video.isEmpty())
+            continue;
+        ProjectSummary s;
+        s.projectFile = fi.absoluteFilePath();
+        s.video = video;
+        s.model = o.value(QStringLiteral("model")).toString();
+        s.duration = o.value(QStringLiteral("duration")).toDouble();
+        s.complete = o.value(QStringLiteral("complete")).toBool();
+        s.segmentCount = int(o.value(QStringLiteral("segments")).toArray().size());
+        for (const QJsonValue& v : o.value(QStringLiteral("covered")).toArray()) {
+            const QJsonArray pair = v.toArray();
+            if (pair.size() >= 2)
+                s.coveredSeconds += qMax(0.0, pair.at(1).toDouble() - pair.at(0).toDouble());
+        }
+        s.videoExists = QFileInfo::exists(video);
+        s.updatedAt = fi.lastModified();
+        s.createdAt = QDateTime::fromString(o.value(QStringLiteral("createdAt")).toString(), Qt::ISODate);
+        if (!s.createdAt.isValid())
+            s.createdAt = fi.birthTime().isValid() ? fi.birthTime() : s.updatedAt;
+        out.append(std::move(s));
+    }
+    return out;
 }

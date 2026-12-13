@@ -1,11 +1,14 @@
 #pragma once
 
 #include "core/pipeline.h"
+#include "droppage.h"
 
 #include <QMainWindow>
 
-class DropPage;
+class QAction;
 class QStackedWidget;
+class QSystemTrayIcon;
+class UpdateChecker;
 class WorkspacePage;
 
 // 两页：拖放 → 工作台（边处理边预览、编辑、导出）
@@ -14,7 +17,7 @@ class MainWindow : public QMainWindow {
 public:
     explicit MainWindow(QWidget* parent = nullptr);
 
-    void openFile(const QString& path) { startFile(path); }
+    void openFile(const QString& path) { startFiles({path}); }
 
 protected:
     void dragEnterEvent(QDragEnterEvent* event) override;
@@ -25,13 +28,19 @@ protected:
 private:
     void chooseFile();
     void importSubtitles();
-    void startFile(const QString& path);
-    // 批量：拖入或选中多个视频，依次处理（已处理过的跳过）
+    void openHistory(const QString& video, const QString& modelId, bool forceRestart);
+    bool startFile(const QString& path, bool fromQueue);
+    // 批量 / 随时追加：拖入或选中单个或多个视频，空闲时立即处理，处理中追加到队列
     void startFiles(const QStringList& paths);
     void startNextInQueue();
+    void syncTasksToUi();
     bool ensureModel();
     bool ensureApiKey();
     void openSettings();
+    void checkUpdatesManual();
+    void setupTray();
+    void showMainWindow();
+    void quitApp();
     void retranslate();
     void showDropPage();
     void prepareFurigana(); // 开着振假名：加载字典，没有就在后台下载
@@ -40,9 +49,15 @@ private:
     QStackedWidget* m_pages;
     DropPage* m_drop;
     WorkspacePage* m_workspace;
+    UpdateChecker* m_updates = nullptr;
+    QSystemTrayIcon* m_tray = nullptr;
+    QAction* m_trayStatus = nullptr;
+    bool m_reallyQuit = false;
     QString m_currentFile;
     bool m_retranslating = false;
-    QStringList m_queue;  // 批量处理中还没开始的视频
+    QList<TaskItem> m_tasks; // 首页任务队列（含进行中、排队中、已结束）
+    int m_activeTask = -1;
+    QString m_activeStage;
     bool m_batch = false;
     class DictionaryDownloader* m_dictDownload = nullptr;
 };

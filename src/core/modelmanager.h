@@ -42,5 +42,7 @@ private:
     QPointer<QNetworkReply> m_reply;
     QFile m_file;
     QElapsedTimer m_timer;
+    qint64 m_resumeOffset = 0;
+    bool m_opened = false;
     bool m_canceled = false;
 };

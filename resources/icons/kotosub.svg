@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1E2B4A"/>
+      <stop offset="55%" stop-color="#131C33"/>
+      <stop offset="100%" stop-color="#0B1020"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.28" cy="0.22" r="0.72">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.42"/>
+      <stop offset="55%" stop-color="#38BDF8" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#0B1020" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="frame" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.11"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.04"/>
+    </linearGradient>
+    <linearGradient id="playGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#BAE6FD"/>
+    </linearGradient>
+    <linearGradient id="subPrimary" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+    <linearGradient id="subSecondary" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#FDE68A"/>
+      <stop offset="100%" stop-color="#FBBF24"/>
+    </linearGradient>
+    <filter id="softShadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#000000" flood-opacity="0.42"/>
+    </filter>
+  </defs>
+
+  <!-- macOS Squircle Base -->
+  <rect x="96" y="96" width="832" height="832" rx="190" fill="url(#bg)" filter="url(#softShadow)"/>
+  <rect x="96" y="96" width="832" height="832" rx="190" fill="url(#glow)"/>
+  <rect x="98" y="98" width="828" height="828" rx="188" fill="none" stroke="#FFFFFF" stroke-opacity="0.15" stroke-width="4"/>
+
+  <!-- Cinema Frame -->
+  <rect x="212" y="226" width="600" height="354" rx="46" fill="url(#frame)" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="3"/>
+
+  <!-- Subtle Speech Waveform Bars -->
+  <rect x="308" y="366" width="22" height="74" rx="11" fill="#7DD3FC" fill-opacity="0.45"/>
+  <rect x="348" y="334" width="22" height="138" rx="11" fill="#7DD3FC" fill-opacity="0.72"/>
+  <rect x="654" y="334" width="22" height="138" rx="11" fill="#A5B4FC" fill-opacity="0.72"/>
+  <rect x="694" y="366" width="22" height="74" rx="11" fill="#A5B4FC" fill-opacity="0.45"/>
+
+  <!-- Rounded Play Triangle -->
+  <path d="M460 326 C460 310 478 300 492 309 L608 386 C620 394 620 412 608 420 L492 497 C478 506 460 496 460 480 Z"
+        fill="url(#playGrad)"/>
+
+  <!-- Bilingual Subtitle Bars -->
+  <rect x="252" y="636" width="520" height="52" rx="26" fill="url(#subPrimary)"/>
+  <rect x="312" y="716" width="232" height="38" rx="19" fill="url(#subSecondary)" fill-opacity="0.95"/>
+  <rect x="566" y="716" width="146" height="38" rx="19" fill="#E2E8F0" fill-opacity="0.88"/>
+</svg>

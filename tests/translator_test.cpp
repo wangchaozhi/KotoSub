@@ -1,11 +1,84 @@
 #include "check.h"
 #include "core/translator.h"
 
+#include <QCoreApplication>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QTcpServer>
+#include <QTcpSocket>
+#include <functional>
 
-int main()
+namespace {
+
+struct MockReply {
+    int status = 200;
+    QByteArray body;
+    QByteArray extraHeaders;
+};
+
+// 本地假接口：收完整 HTTP POST 请求并交给 handler 返回响应（在 Translator::post 的事件循环里驱动）
+class MockServer : public QTcpServer {
+public:
+    std::function<MockReply(const QJsonObject&)> handler;
+    int count = 0;
+
+    MockServer()
+    {
+        listen(QHostAddress::LocalHost, 0);
+        connect(this, &QTcpServer::newConnection, this, [this] {
+            while (QTcpSocket* sock = nextPendingConnection()) {
+                auto buf = std::make_shared<QByteArray>();
+                connect(sock, &QTcpSocket::readyRead, this, [this, sock, buf] {
+                    buf->append(sock->readAll());
+                    const int sep = buf->indexOf("\r\n\r\n");
+                    if (sep < 0)
+                        return;
+                    int contentLen = 0;
+                    for (const QByteArray& line : buf->left(sep).split('\n')) {
+                        if (line.toLower().startsWith("content-length:"))
+                            contentLen = line.mid(15).trimmed().toInt();
+                    }
+                    if (buf->size() < sep + 4 + contentLen)
+                        return;
+                    const QJsonObject req = QJsonDocument::fromJson(buf->mid(sep + 4, contentLen)).object();
+                    buf->clear();
+                    ++count;
+                    const MockReply r = handler(req);
+                    QByteArray resp = "HTTP/1.1 " + QByteArray::number(r.status) + " OK\r\n"
+                                      "Content-Type: application/json\r\n"
+                                      "Content-Length: " + QByteArray::number(r.body.size()) + "\r\n"
+                                      "Connection: close\r\n"
+                                      + r.extraHeaders + "\r\n" + r.body;
+                    sock->write(resp);
+                    sock->disconnectFromHost();
+                });
+                connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
+            }
+        });
+    }
+
+    QString baseUrl() const { return QStringLiteral("http://127.0.0.1:%1/v1").arg(serverPort()); }
+};
+
+QByteArray chatReply(const QString& content)
 {
+    const QJsonObject obj{{QStringLiteral("choices"),
+                           QJsonArray{QJsonObject{{QStringLiteral("message"), QJsonObject{{QStringLiteral("content"), content}}}}}},
+                          {QStringLiteral("usage"), QJsonObject{{QStringLiteral("prompt_tokens"), 10}, {QStringLiteral("completion_tokens"), 5}}}};
+    return QJsonDocument(obj).toJson(QJsonDocument::Compact);
+}
+
+int requestLineCount(const QJsonObject& req)
+{
+    const QString user = req.value(QStringLiteral("messages")).toArray().at(1).toObject().value(QStringLiteral("content")).toString();
+    return int(QJsonDocument::fromJson(user.toUtf8()).object().value(QStringLiteral("lines")).toArray().size());
+}
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+    QCoreApplication app(argc, argv);
     expectEq("plain object", Translator::parseReply(QStringLiteral("{\"t\":[\"你好\",\"再见\"]}"), 2).join(QLatin1Char('|')),
              QStringLiteral("你好|再见"));
     expectEq("fenced", Translator::parseReply(QStringLiteral("```json\n{\"t\": [\"一\"]}\n```"), 1).join(QLatin1Char('|')),
@@ -92,6 +165,96 @@ int main()
     expectEq("asr whole word", more[1].ja, QStringLiteral("ベイスターズは3位"));
     expectEq("asr not inside longer word", more[2].ja, QStringLiteral("ベースボールの話"));
     expectEq("asr skips one-off", more[3].ja, QStringLiteral("ライチャンと言うかな"));
+
+    // Retry-After 与 Gemini retryDelay 解析
+    expectEq("retry-after header seconds", Translator::parseRetryAfter("3", {}), 3000);
+    expectEq("retry-after gemini retryDelay",
+             Translator::parseRetryAfter({}, R"([{"error":{"details":[{"retryDelay":"1.5s"}]}}])"), 1500);
+    expectEq("retry-after missing", Translator::parseRetryAfter({}, "{}"), -1);
+
+    // 1. 条数对不上时先整批重试一次，仍不行则对半拆开（4 行 -> 重试 1 次 + 拆成 2 + 2 = 共 4 次请求，不拆到单行）
+    {
+        MockServer srv;
+        srv.handler = [](const QJsonObject& req) -> MockReply {
+            const int n = requestLineCount(req);
+            if (n > 2)
+                return {200, chatReply(QStringLiteral("{\"t\":[\"少了一条\"]}")), {}};
+            QJsonArray arr;
+            for (int i = 0; i < n; ++i)
+                arr.append(QStringLiteral("译%1").arg(i));
+            return {200, chatReply(QString::fromUtf8(QJsonDocument(QJsonObject{{QStringLiteral("t"), arr}}).toJson(QJsonDocument::Compact))), {}};
+        };
+        TranslatorConfig c;
+        c.baseUrl = srv.baseUrl();
+        c.model = QStringLiteral("test");
+        c.baseRetryWaitMs = 5;
+        Translator t(c);
+        const auto out = t.translateLines({QStringLiteral("一。"), QStringLiteral("二。"), QStringLiteral("三。"), QStringLiteral("四。")},
+                                          {}, {}, nullptr);
+        expectEq("binary split count", int(out.zh.size()), 4);
+        expectEq("binary split translated", out.zh.join(QLatin1Char('|')), QStringLiteral("译0|译1|译0|译1"));
+        expectEq("binary split requests", srv.count, 4);
+    }
+
+    // 2. 429 限速：按上限重试后停止，不拆成单行制造更多请求
+    {
+        MockServer srv;
+        srv.handler = [](const QJsonObject&) -> MockReply {
+            return {429, R"([{"error":{"message":"quota exceeded","details":[{"retryDelay":"0.01s"}]}}])", "Retry-After: 0\r\n"};
+        };
+        TranslatorConfig c;
+        c.baseUrl = srv.baseUrl();
+        c.model = QStringLiteral("test");
+        c.maxRateLimitRetries = 2;
+        c.baseRetryWaitMs = 5;
+        Translator t(c);
+        const auto out = t.translateLines({QStringLiteral("一。"), QStringLiteral("二。"), QStringLiteral("三。"), QStringLiteral("四。")},
+                                          {}, {}, nullptr);
+        expectEq("429 no split requests", srv.count, 3); // 首次 + 2 次重试
+        expectEq("429 rateLimited counter", t.usage().rateLimited, 3);
+        check("429 not fatal", !out.fatal);
+        check("429 error mentions rate limit", out.error.contains(QStringLiteral("限速")));
+    }
+
+    // 3. reasoning_effort 不被服务支持时自动去掉并重发，之后不再带
+    {
+        MockServer srv;
+        int sawReasoning = 0;
+        srv.handler = [&](const QJsonObject& req) -> MockReply {
+            if (req.contains(QStringLiteral("reasoning_effort"))) {
+                ++sawReasoning;
+                return {400, R"({"error":{"message":"Unknown parameter: reasoning_effort"}})", {}};
+            }
+            return {200, chatReply(QStringLiteral("{\"t\":[\"你好\"]}")), {}};
+        };
+        TranslatorConfig c;
+        c.baseUrl = srv.baseUrl();
+        c.model = QStringLiteral("test");
+        c.reasoningEffort = QStringLiteral("low");
+        Translator t(c);
+        const auto a = t.translateLines({QStringLiteral("こんにちは")}, {}, {}, nullptr);
+        const auto b = t.translateLines({QStringLiteral("さようなら")}, {}, {}, nullptr);
+        expectEq("reasoning fallback first", a.zh.value(0), QStringLiteral("你好"));
+        expectEq("reasoning fallback second", b.zh.value(0), QStringLiteral("你好"));
+        expectEq("reasoning sent only once", sawReasoning, 1);
+        expectEq("reasoning total requests", srv.count, 3);
+    }
+
+    // 4. Gemini 数组格式 400 API key 无效直接判定 Fatal，不重试
+    {
+        MockServer srv;
+        srv.handler = [](const QJsonObject&) -> MockReply {
+            return {400, R"([{"error":{"code":400,"message":"Please pass a valid API key","status":"INVALID_ARGUMENT"}}])", {}};
+        };
+        TranslatorConfig c;
+        c.baseUrl = srv.baseUrl();
+        c.model = QStringLiteral("gemini-flash-latest");
+        Translator t(c);
+        const auto out = t.translateLines({QStringLiteral("こんにちは")}, {}, {}, nullptr);
+        check("gemini invalid key fatal", out.fatal);
+        expectEq("gemini invalid key no retry", srv.count, 1);
+        check("gemini array error message parsed", out.error.contains(QStringLiteral("Please pass a valid API key")));
+    }
 
     std::printf("%d failure(s)\n", g_failures);
     return g_failures;

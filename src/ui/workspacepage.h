@@ -7,6 +7,7 @@
 #include <QTimer>
 #include <QWidget>
 
+class DictLookupBar;
 class QAudioOutput;
 class QLabel;
 class QMediaPlayer;
@@ -121,6 +122,8 @@ private:
     QPushButton* m_split;
     QPushButton* m_merge;
     QPushButton* m_delete;
+    QPushButton* m_dictToggle;
+    DictLookupBar* m_dictBar;
     QPushButton* m_newVideo;
     QPushButton* m_burn;
     QPushButton* m_export;

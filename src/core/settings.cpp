@@ -1,15 +1,21 @@
 #include "settings.h"
 
+#include "localllm.h"
 #include "modelmanager.h"
 
 #include <QCoreApplication>
+#include <QDir>
 #include <QEventLoop>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QObject>
+#include <QSaveFile>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QTimer>
 #include <cstdio>
-#include <qtkeychain/keychain.h>
 
 namespace Settings {
 
@@ -26,11 +32,18 @@ QString providerKey(const char* name)
 
 const QList<TranslateProvider>& providers()
 {
+    // 同时请求数：免费额度的服务每分钟请求数有限，本地 Ollama 一次只算得动一两个请求
+    // 推理强度：Gemini Flash 默认先长时间思考，翻译字幕用不着；low 在 2.5 / 3 系列都能用
     static const QList<TranslateProvider> list = {
-        {QStringLiteral("deepseek"), QStringLiteral("DeepSeek"), QStringLiteral("https://api.deepseek.com/v1"), QStringLiteral("deepseek-chat"), true},
-        {QStringLiteral("openai"), QStringLiteral("OpenAI"), QStringLiteral("https://api.openai.com/v1"), QStringLiteral("gpt-4o-mini"), true},
-        {QStringLiteral("ollama"), QObject::tr("本地 Ollama（离线）"), QStringLiteral("http://127.0.0.1:11434/v1"), QStringLiteral("qwen2.5:7b"), false},
-        {QStringLiteral("custom"), QObject::tr("其他 OpenAI 兼容服务"), QString(), QString(), true},
+        {QStringLiteral("dict"), QObject::tr("本地词典直译（离线草稿）"), QString(), QString(), false, 1},
+        {QStringLiteral("local"), QObject::tr("内置本地模型（llama.cpp 离线）"), QString(), LocalLlm::defaultModelId(), false, 2},
+        {QStringLiteral("gemini"), QStringLiteral("Google AI Studio（Gemini）"),
+         QStringLiteral("https://generativelanguage.googleapis.com/v1beta/openai"), QStringLiteral("gemini-flash-latest"), true, 2,
+         QStringLiteral("low")},
+        {QStringLiteral("deepseek"), QStringLiteral("DeepSeek"), QStringLiteral("https://api.deepseek.com/v1"), QStringLiteral("deepseek-chat"), true, 6},
+        {QStringLiteral("openai"), QStringLiteral("OpenAI"), QStringLiteral("https://api.openai.com/v1"), QStringLiteral("gpt-4o-mini"), true, 4},
+        {QStringLiteral("ollama"), QObject::tr("本地 Ollama（离线）"), QStringLiteral("http://127.0.0.1:11434/v1"), QStringLiteral("qwen2.5:7b"), false, 2},
+        {QStringLiteral("custom"), QObject::tr("其他 OpenAI 兼容服务"), QString(), QString(), true, 4},
     };
     return list;
 }
@@ -72,6 +85,26 @@ QString modelName()
 void setModelName(const QString& model)
 {
     QSettings().setValue(providerKey("model"), model.trimmed());
+}
+
+int parallel()
+{
+    return qBound(1, QSettings().value(providerKey("parallel"), provider(providerId()).parallel).toInt(), 16);
+}
+
+void setParallel(int n)
+{
+    QSettings().setValue(providerKey("parallel"), qBound(1, n, 16));
+}
+
+QString reasoningEffort()
+{
+    return QSettings().value(providerKey("reasoning"), provider(providerId()).reasoningEffort).toString();
+}
+
+void setReasoningEffort(const QString& effort)
+{
+    QSettings().setValue(providerKey("reasoning"), effort);
 }
 
 QString asrModel()
@@ -196,64 +229,142 @@ QList<QPair<QString, QString>> parseGlossary(const QString& text)
     return out;
 }
 
+bool closeToTray()
+{
+    return QSettings().value(QStringLiteral("app/closeToTray"), true).toBool();
+}
+
+void setCloseToTray(bool on)
+{
+    QSettings().setValue(QStringLiteral("app/closeToTray"), on);
+}
+
+#ifdef Q_OS_MACOS
+namespace {
+QString launchAgentPath()
+{
+    return QDir::homePath() + QStringLiteral("/Library/LaunchAgents/io.github.wangchaozhi.kotosub.plist");
+}
+} // namespace
+
+bool autoStart()
+{
+    return QFileInfo::exists(launchAgentPath());
+}
+
+bool setAutoStart(bool on, QString* error)
+{
+    const QString path = launchAgentPath();
+    if (!on) {
+        if (QFile::exists(path) && !QFile::remove(path)) {
+            if (error)
+                *error = QObject::tr("无法删除开机自启配置：%1").arg(path);
+            return false;
+        }
+        return true;
+    }
+    const QString exe = QCoreApplication::applicationFilePath();
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    const QString plist = QStringLiteral(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\">\n"
+        "<dict>\n"
+        "  <key>Label</key>\n"
+        "  <string>io.github.wangchaozhi.kotosub</string>\n"
+        "  <key>ProgramArguments</key>\n"
+        "  <array>\n"
+        "    <string>%1</string>\n"
+        "    <string>--minimized</string>\n"
+        "  </array>\n"
+        "  <key>RunAtLoad</key>\n"
+        "  <true/>\n"
+        "</dict>\n"
+        "</plist>\n").arg(exe.toHtmlEscaped());
+    QSaveFile f(path);
+    if (!f.open(QIODevice::WriteOnly) || f.write(plist.toUtf8()) < 0 || !f.commit()) {
+        if (error)
+            *error = QObject::tr("无法写入开机自启配置：%1").arg(f.errorString());
+        return false;
+    }
+    return true;
+}
+#elif defined(Q_OS_WIN)
+bool autoStart()
+{
+    QSettings run(QStringLiteral("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+                  QSettings::NativeFormat);
+    return !run.value(QStringLiteral("KotoSub")).toString().isEmpty();
+}
+
+bool setAutoStart(bool on, QString* error)
+{
+    Q_UNUSED(error);
+    QSettings run(QStringLiteral("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+                  QSettings::NativeFormat);
+    if (on)
+        run.setValue(QStringLiteral("KotoSub"),
+                     QStringLiteral("\"%1\" --minimized").arg(QDir::toNativeSeparators(QCoreApplication::applicationFilePath())));
+    else
+        run.remove(QStringLiteral("KotoSub"));
+    return true;
+}
+#else
+bool autoStart() { return false; }
+bool setAutoStart(bool, QString* error)
+{
+    if (error)
+        *error = QObject::tr("当前系统暂不支持开机自启设置");
+    return false;
+}
+#endif
+
+QString keysFilePath()
+{
+    return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/keys.json");
+}
+
+namespace {
+
+QJsonObject loadKeysObject()
+{
+    QFile f(keysFilePath());
+    if (!f.open(QIODevice::ReadOnly))
+        return {};
+    return QJsonDocument::fromJson(f.readAll()).object();
+}
+
+} // namespace
+
 QString apiKey(const QString& providerId)
 {
-    const QString env = qEnvironmentVariable("JIMAKU_API_KEY");
-    if (!env.isEmpty())
+    if (const QString env = qEnvironmentVariable("KOTOSUB_API_KEY"); !env.isEmpty())
         return env;
-    QKeychain::ReadPasswordJob job(kService);
-    job.setAutoDelete(false);
-    job.setKey(providerId);
-    QEventLoop loop;
-    QObject::connect(&job, &QKeychain::Job::finished, &loop, &QEventLoop::quit);
-    // 命令行模式下钥匙串可能在等授权弹窗（看不到的话就一直卡着）：先提示，等太久就放弃
-    QTimer hint, giveUp;
-    bool timedOut = false;
-    if (QCoreApplication::instance() && !QCoreApplication::instance()->inherits("QGuiApplication")) {
-        hint.setSingleShot(true);
-        QObject::connect(&hint, &QTimer::timeout, [] {
-            std::fputs(qPrintable(QCoreApplication::translate("Settings", "正在等待系统钥匙串授权：如果弹出了对话框请点“允许”，"
-                                                                          "也可以用环境变量 JIMAKU_API_KEY 传入 key\n")),
-                       stderr);
-        });
-        hint.start(3000);
-        giveUp.setSingleShot(true);
-        QObject::connect(&giveUp, &QTimer::timeout, &loop, [&] {
-            timedOut = true;
-            loop.quit();
-        });
-        giveUp.start(120000);
-    }
-    job.start();
-    loop.exec();
-    if (timedOut) {
-        std::fputs(qPrintable(QCoreApplication::translate("Settings", "等待钥匙串授权超时（2 分钟），没有读到 API key\n")), stderr);
-        return {};
-    }
-    return job.error() == QKeychain::NoError ? job.textData() : QString();
+    if (const QString env = qEnvironmentVariable("JIMAKU_API_KEY"); !env.isEmpty())
+        return env;
+    return loadKeysObject().value(providerId).toString().trimmed();
 }
 
 bool setApiKey(const QString& providerId, const QString& key, QString* error)
 {
-    QEventLoop loop;
-    QKeychain::Job* job = nullptr;
-    QKeychain::WritePasswordJob write(kService);
-    QKeychain::DeletePasswordJob remove(kService);
-    if (key.isEmpty()) {
-        job = &remove;
-    } else {
-        write.setTextData(key);
-        job = &write;
-    }
-    job->setAutoDelete(false);
-    job->setKey(providerId);
-    QObject::connect(job, &QKeychain::Job::finished, &loop, &QEventLoop::quit);
-    job->start();
-    loop.exec();
-    if (job->error() != QKeychain::NoError && job->error() != QKeychain::EntryNotFound) {
-        *error = job->errorString();
+    QJsonObject obj = loadKeysObject();
+    const QString trimmed = key.trimmed();
+    if (trimmed.isEmpty())
+        obj.remove(providerId);
+    else
+        obj.insert(providerId, trimmed);
+
+    const QString path = keysFilePath();
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QSaveFile f(path);
+    if (!f.open(QIODevice::WriteOnly)
+        || f.write(QJsonDocument(obj).toJson(QJsonDocument::Indented)) < 0
+        || !f.commit()) {
+        if (error)
+            *error = QObject::tr("无法保存密钥配置文件：%1").arg(f.errorString());
         return false;
     }
+    QFile::setPermissions(path, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
     return true;
 }
 
@@ -271,6 +382,13 @@ TranslatorConfig translatorConfig()
     c.glossary = parseGlossary(glossaryText());
     c.subtitleStyle = subtitleStyle();
     c.translateLyrics = translateLyrics();
+    c.parallel = parallel();
+    c.reasoningEffort = reasoningEffort();
+    if (providerId() == QLatin1String("dict")) {
+        c.localDictMode = true;
+    } else if (providerId() == QLatin1String("local")) {
+        c.localLlmModelPath = LocalLlm::modelPath(modelName());
+    }
     c.cacheDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + QStringLiteral("/translate");
     return c;
 }

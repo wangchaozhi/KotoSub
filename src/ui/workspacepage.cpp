@@ -2,6 +2,7 @@
 
 #include "core/burner.h"
 #include "core/furigana.h"
+#include "dictpopup.h"
 #include "core/segmentedit.h"
 #include "core/mediadecoder.h"
 #include "core/settings.h"
@@ -21,9 +22,12 @@
 #include <QLabel>
 #include <QMediaFormat>
 #include <QMediaPlayer>
+#include <QMenu>
 #include <QMessageBox>
+#include <QPainter>
 #include <QProgressDialog>
 #include <QPushButton>
+#include <QShortcut>
 #include <QSplitter>
 #include <QStandardPaths>
 #include <QStyle>
@@ -44,13 +48,39 @@ QString clock(double seconds)
     return QStringLiteral("%1:%2").arg(s / 60, 2, 10, QLatin1Char('0')).arg(s % 60, 2, 10, QLatin1Char('0'));
 }
 
+QIcon makeBackIcon(const QColor& color)
+{
+    QPixmap pm(36, 36);
+    pm.setDevicePixelRatio(2.0);
+    pm.fill(Qt::transparent);
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing);
+    QPen pen(color, 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+    p.setPen(pen);
+    p.drawLine(QPointF(11.5, 4.0), QPointF(6.5, 9.0));
+    p.drawLine(QPointF(6.5, 9.0), QPointF(11.5, 14.0));
+    return QIcon(pm);
+}
+
 } // namespace
 
 WorkspacePage::WorkspacePage(QWidget* parent)
     : QWidget(parent)
     , m_model(new SubtitleModel(this))
 {
-    // 顶栏：文件名、进度、取消、设置
+    // 顶栏：返回箭头、文件名、进度、取消、设置
+    m_newVideo = new QPushButton(this);
+    m_newVideo->setFlat(true);
+    m_newVideo->setIcon(makeBackIcon(palette().color(QPalette::WindowText)));
+    m_newVideo->setIconSize(QSize(18, 18));
+    m_newVideo->setFixedSize(28, 28);
+    m_newVideo->setCursor(Qt::PointingHandCursor);
+    m_newVideo->setToolTip(tr("返回首页查看历史记录和任务队列（正在处理的任务会在后台继续）"));
+    m_newVideo->setStyleSheet(QStringLiteral(
+        "QPushButton { border-radius: 6px; padding: 0; }"
+        "QPushButton:hover { background: rgba(128, 128, 128, 0.16); }"));
+    connect(m_newVideo, &QPushButton::clicked, this, &WorkspacePage::newVideoRequested);
+
     m_title = new QLabel(this);
     QFont f = m_title->font();
     f.setBold(true);
@@ -68,8 +98,10 @@ WorkspacePage::WorkspacePage(QWidget* parent)
     settings->setFlat(true);
     connect(settings, &QPushButton::clicked, this, &WorkspacePage::settingsRequested);
     auto* top = new QHBoxLayout;
+    top->setSpacing(6);
+    top->addWidget(m_newVideo);
     top->addWidget(m_title);
-    top->addSpacing(12);
+    top->addSpacing(8);
     top->addWidget(m_status, 1);
     top->addWidget(m_cancel);
     top->addWidget(settings);
@@ -200,7 +232,45 @@ WorkspacePage::WorkspacePage(QWidget* parent)
     m_merge = tool(tr("与下一行合并"), tr("把选中行和下一行合成一行"), &WorkspacePage::mergeWithNext);
     m_delete = tool(tr("删除"), tr("删除选中的行"), &WorkspacePage::deleteSelected);
     eb->addStretch();
-    connect(m_table->selectionModel(), &QItemSelectionModel::selectionChanged, this, &WorkspacePage::updateEditButtons);
+    m_dictToggle = new QPushButton(tr("查词"), m_editBar);
+    m_dictToggle->setCheckable(true);
+    m_dictToggle->setToolTip(tr("打开本地日语词典查词栏（⌘D）：点选字幕中的词语查看中文释义"));
+    eb->addWidget(m_dictToggle);
+
+    m_dictBar = new DictLookupBar(this);
+    m_dictBar->hide();
+    connect(m_dictToggle, &QPushButton::toggled, this, [this](bool on) {
+        m_dictBar->setVisible(on);
+        if (on) {
+            const int row = selectedRow();
+            m_dictBar->setSentence(row >= 0 ? m_model->segments().at(row).ja : QString());
+        }
+    });
+    auto* dictShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+D")), this);
+    connect(dictShortcut, &QShortcut::activated, this, [this] {
+        m_dictToggle->setChecked(true);
+        m_dictBar->focusSearch();
+    });
+    m_table->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_table, &QTableView::customContextMenuRequested, this, [this](const QPoint& pos) {
+        const QModelIndex idx = m_table->indexAt(pos);
+        if (!idx.isValid())
+            return;
+        m_table->selectRow(idx.row());
+        QMenu menu(this);
+        menu.addAction(tr("在本地词典中查词"), this, [this, idx] {
+            m_dictToggle->setChecked(true);
+            m_dictBar->setSentence(m_model->segments().at(idx.row()).ja);
+        });
+        menu.exec(m_table->viewport()->mapToGlobal(pos));
+    });
+    connect(m_table->selectionModel(), &QItemSelectionModel::selectionChanged, this, [this] {
+        updateEditButtons();
+        if (m_dictBar->isVisible()) {
+            const int row = selectedRow();
+            m_dictBar->setSentence(row >= 0 ? m_model->segments().at(row).ja : QString());
+        }
+    });
     connect(m_model, &QAbstractItemModel::modelReset, this, [this] {
         updateBanner();
         refreshOverlay();
@@ -211,6 +281,7 @@ WorkspacePage::WorkspacePage(QWidget* parent)
     auto* ll = new QVBoxLayout(lower);
     ll->setContentsMargins(0, 0, 0, 0);
     ll->addWidget(m_editBar);
+    ll->addWidget(m_dictBar);
     ll->addWidget(m_table, 1);
 
     auto* split = new QSplitter(Qt::Vertical, this);
@@ -220,8 +291,6 @@ WorkspacePage::WorkspacePage(QWidget* parent)
     split->setStretchFactor(1, 2);
     split->setChildrenCollapsible(false);
 
-    m_newVideo = new QPushButton(tr("处理新视频"), this);
-    connect(m_newVideo, &QPushButton::clicked, this, &WorkspacePage::newVideoRequested);
     m_burn = new QPushButton(tr("烧录到视频…"), this);
     connect(m_burn, &QPushButton::clicked, this, &WorkspacePage::burnIn);
     m_export = new QPushButton(tr("导出字幕…"), this);
@@ -230,8 +299,7 @@ WorkspacePage::WorkspacePage(QWidget* parent)
     auto* hint = new QLabel(tr("单击一行跳到那里播放，处理完成后双击修改，⌘Z 撤销"), this);
     hint->setForegroundRole(QPalette::PlaceholderText);
     auto* bottom = new QHBoxLayout;
-    bottom->addWidget(m_newVideo);
-    bottom->addWidget(hint, 1, Qt::AlignCenter);
+    bottom->addWidget(hint, 1);
     bottom->addWidget(m_burn);
     bottom->addWidget(m_export);
 
@@ -438,7 +506,6 @@ void WorkspacePage::setProcessing(bool on)
     m_processing = on;
     m_cancel->setVisible(on);
     m_cancel->setEnabled(on);
-    m_newVideo->setEnabled(!on);
     const bool hasLines = m_model->rowCount() > 0;
     m_burn->setEnabled(!on && hasLines);
     m_export->setEnabled(!on && hasLines);
