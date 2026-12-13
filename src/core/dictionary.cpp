@@ -193,29 +193,36 @@ QList<DictSense> deserializeSenses(const QByteArray& json)
 }
 
 // 每个线程维护自己的只读 SQLite 连接，满足 Qt QSqlDatabase 的同线程限制
+struct ThreadDictHolder {
+    QString connName;
+    QString path;
+    int generation = -1;
+    void reset()
+    {
+        if (!connName.isEmpty() && QCoreApplication::instance() && QSqlDatabase::contains(connName)) {
+            {
+                QSqlDatabase db = QSqlDatabase::database(connName, false);
+                if (db.isOpen())
+                    db.close();
+            }
+            QSqlDatabase::removeDatabase(connName);
+        }
+        connName.clear();
+        path.clear();
+        generation = -1;
+    }
+    ~ThreadDictHolder() { reset(); }
+};
+
+ThreadDictHolder& threadDictHolder()
+{
+    thread_local ThreadDictHolder holder;
+    return holder;
+}
+
 QSqlDatabase threadDictDb(const QString& path, int generation)
 {
-    struct Holder {
-        QString connName;
-        QString path;
-        int generation = -1;
-        void reset()
-        {
-            if (!connName.isEmpty() && QCoreApplication::instance() && QSqlDatabase::contains(connName)) {
-                {
-                    QSqlDatabase db = QSqlDatabase::database(connName, false);
-                    if (db.isOpen())
-                        db.close();
-                }
-                QSqlDatabase::removeDatabase(connName);
-            }
-            connName.clear();
-            path.clear();
-            generation = -1;
-        }
-        ~Holder() { reset(); }
-    };
-    thread_local Holder holder;
+    ThreadDictHolder& holder = threadDictHolder();
     if (holder.path != path || holder.generation != generation || holder.connName.isEmpty()
         || !QSqlDatabase::contains(holder.connName)) {
         holder.reset();
@@ -243,10 +250,7 @@ Dictionary& Dictionary::instance()
     return dict;
 }
 
-Dictionary::Dictionary()
-    : m_connName(QStringLiteral("jimaku_dict_%1").arg(quintptr(this)))
-{
-}
+Dictionary::Dictionary() = default;
 
 Dictionary::~Dictionary()
 {
@@ -277,59 +281,81 @@ bool Dictionary::open(const QString& dbPath, QString* error)
             *error = QObject::tr("词典文件不存在：%1").arg(dbPath);
         return false;
     }
-    QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), m_connName);
-    db.setDatabaseName(dbPath);
-    db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY"));
-    if (!db.open()) {
-        if (error)
-            *error = db.lastError().text();
-        close();
-        return false;
+    // 临时连接仅用于校验和读取元信息，读完即关，避免跨线程持有 QSqlDatabase
+    const QString metaConn
+        = QStringLiteral("jimaku_dict_meta_%1_%2").arg(quintptr(this)).arg(quintptr(QThread::currentThreadId()));
+    QString title;
+    int count = 0;
+    bool ok = false;
+    {
+        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), metaConn);
+        db.setDatabaseName(dbPath);
+        db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY"));
+        if (!db.open()) {
+            if (error)
+                *error = db.lastError().text();
+        } else {
+            ok = true;
+            QSqlQuery q(db);
+            if (q.exec(QStringLiteral("SELECT value FROM meta WHERE key = 'title'")) && q.next())
+                title = q.value(0).toString();
+            if (q.exec(QStringLiteral("SELECT COUNT(*) FROM entries")) && q.next())
+                count = q.value(0).toInt();
+            db.close();
+        }
     }
-    m_path = dbPath;
+    QSqlDatabase::removeDatabase(metaConn);
+    if (!ok)
+        return false;
+    {
+        QWriteLocker lock(&m_lock);
+        m_path = dbPath;
+        m_title = title;
+        m_entryCount = count;
+    }
     ++m_generation;
-    QSqlQuery q(db);
-    if (q.exec(QStringLiteral("SELECT value FROM meta WHERE key = 'title'")) && q.next())
-        m_title = q.value(0).toString();
-    if (q.exec(QStringLiteral("SELECT COUNT(*) FROM entries")) && q.next())
-        m_entryCount = q.value(0).toInt();
     return true;
 }
 
 void Dictionary::close()
 {
-    if (QSqlDatabase::contains(m_connName)) {
-        {
-            QSqlDatabase db = QSqlDatabase::database(m_connName, false);
-            if (db.isOpen())
-                db.close();
-        }
-        QSqlDatabase::removeDatabase(m_connName);
+    {
+        QWriteLocker lock(&m_lock);
+        m_path.clear();
+        m_title.clear();
+        m_entryCount = 0;
     }
-    m_path.clear();
-    m_title.clear();
-    m_entryCount = 0;
     ++m_generation;
+    // 立刻释放当前线程持有的只读句柄（Windows 上覆盖 SQLite 文件前必须释放）
+    threadDictHolder().reset();
 }
 
 bool Dictionary::isOpen() const
 {
+    QReadLocker lock(&m_lock);
     return !m_path.isEmpty();
 }
 
 QString Dictionary::title() const
 {
+    QReadLocker lock(&m_lock);
     return m_title;
 }
 
 int Dictionary::entryCount() const
 {
+    QReadLocker lock(&m_lock);
     return m_entryCount;
 }
 
 QList<DictEntry> Dictionary::lookup(const QString& surface, const QString& base, const QString& reading, int limit) const
 {
-    if (!isOpen())
+    QString dbPath;
+    {
+        QReadLocker lock(&m_lock);
+        dbPath = m_path;
+    }
+    if (dbPath.isEmpty())
         return {};
     const QString surf = surface.trimmed();
     const QString lemma = base.trimmed();
@@ -346,7 +372,7 @@ QList<DictEntry> Dictionary::lookup(const QString& surface, const QString& base,
     if (!surfHira.isEmpty() && !keys.contains(surfHira))
         keys << surfHira;
 
-    QSqlDatabase db = threadDictDb(m_path, m_generation.load());
+    QSqlDatabase db = threadDictDb(dbPath, m_generation.load());
     if (!db.isOpen())
         return {};
     struct Candidate {
@@ -363,17 +389,20 @@ QList<DictEntry> Dictionary::lookup(const QString& surface, const QString& base,
         if (!q.exec())
             return;
         while (q.next()) {
-            DictEntry e;
-            e.expr = q.value(0).toString();
-            e.reading = q.value(1).toString();
-            e.score = q.value(2).toInt();
-            e.senses = deserializeSenses(q.value(3).toByteArray());
-            if (e.senses.isEmpty())
-                continue;
-            const QString dedupKey = e.expr + QLatin1Char('\t') + e.reading;
+            const QString expr = q.value(0).toString();
+            const QString read = q.value(1).toString();
+            const QString dedupKey = expr + QLatin1Char('\t') + read;
             if (seen.contains(dedupKey))
                 continue;
+            QList<DictSense> senses = deserializeSenses(q.value(3).toByteArray());
+            if (senses.isEmpty())
+                continue;
             seen.insert(dedupKey);
+            DictEntry e;
+            e.expr = expr;
+            e.reading = read;
+            e.score = q.value(2).toInt();
+            e.senses = std::move(senses);
             int rank = baseRank;
             const QString entryReadHira = Furigana::katakanaToHiragana(e.reading.isEmpty() ? e.expr : e.reading);
             if (!readHira.isEmpty() && entryReadHira == readHira)
@@ -586,21 +615,28 @@ bool Dictionary::buildDatabase(const QString& extractedDir, const QString& targe
             q.exec(QStringLiteral("PRAGMA synchronous = OFF"));
             q.exec(QStringLiteral("PRAGMA journal_mode = MEMORY"));
             q.exec(QStringLiteral("PRAGMA temp_store = MEMORY"));
-            q.exec(QStringLiteral("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)"));
-            q.exec(QStringLiteral("CREATE TABLE entries (id INTEGER PRIMARY KEY, expr TEXT NOT NULL, "
-                                  "reading TEXT NOT NULL, score INTEGER NOT NULL, senses BLOB NOT NULL)"));
+            bool dbOk = q.exec(QStringLiteral("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)"))
+                        && q.exec(QStringLiteral("CREATE TABLE entries (id INTEGER PRIMARY KEY, expr TEXT NOT NULL, "
+                                                 "reading TEXT NOT NULL, score INTEGER NOT NULL, senses BLOB NOT NULL)"));
+            if (!dbOk && error)
+                *error = q.lastError().text();
 
-            db.transaction();
-            q.prepare(QStringLiteral("INSERT INTO meta (key, value) VALUES (?, ?)"));
-            q.addBindValue(QStringLiteral("title"));
-            q.addBindValue(title);
-            q.exec();
+            if (dbOk) {
+                db.transaction();
+                q.prepare(QStringLiteral("INSERT INTO meta (key, value) VALUES (?, ?)"));
+                q.addBindValue(QStringLiteral("title"));
+                q.addBindValue(title);
+                dbOk = q.exec();
+                if (!dbOk && error)
+                    *error = q.lastError().text();
+            }
 
             QSqlQuery ins(db);
-            ins.prepare(QStringLiteral("INSERT INTO entries (expr, reading, score, senses) VALUES (?, ?, ?, ?)"));
+            if (dbOk)
+                dbOk = ins.prepare(QStringLiteral("INSERT INTO entries (expr, reading, score, senses) VALUES (?, ?, ?, ?)"));
 
             bool aborted = false;
-            for (int i = 0; i < banks.size(); ++i) {
+            for (int i = 0; dbOk && i < banks.size(); ++i) {
                 if (cancel && cancel->load()) {
                     aborted = true;
                     break;
@@ -614,17 +650,30 @@ bool Dictionary::buildDatabase(const QString& extractedDir, const QString& targe
                     ins.addBindValue(e.reading);
                     ins.addBindValue(e.score);
                     ins.addBindValue(serializeSenses(e.senses));
-                    ins.exec();
+                    if (!ins.exec()) {
+                        dbOk = false;
+                        if (error)
+                            *error = ins.lastError().text();
+                        break;
+                    }
                 }
                 if (progress)
                     progress(i + 1, int(banks.size()));
             }
 
-            if (!aborted) {
-                db.commit();
-                q.exec(QStringLiteral("CREATE INDEX idx_expr ON entries(expr)"));
-                q.exec(QStringLiteral("CREATE INDEX idx_reading ON entries(reading)"));
-                ok = true;
+            if (dbOk && !aborted) {
+                if (!db.commit()) {
+                    dbOk = false;
+                    if (error)
+                        *error = db.lastError().text();
+                } else if (!q.exec(QStringLiteral("CREATE INDEX idx_expr ON entries(expr, score DESC)"))
+                           || !q.exec(QStringLiteral("CREATE INDEX idx_reading ON entries(reading, score DESC)"))) {
+                    dbOk = false;
+                    if (error)
+                        *error = q.lastError().text();
+                } else {
+                    ok = true;
+                }
             } else {
                 db.rollback();
             }
@@ -637,13 +686,24 @@ bool Dictionary::buildDatabase(const QString& extractedDir, const QString& targe
         QFile::remove(tmpPath);
         return false;
     }
-    QFile::remove(targetDbPath);
+    const QString backupPath = targetDbPath + QStringLiteral(".bak");
+    QFile::remove(backupPath);
+    const bool hadOld = QFile::exists(targetDbPath);
+    if (hadOld && !QFile::rename(targetDbPath, backupPath)) {
+        QFile::remove(tmpPath);
+        if (error)
+            *error = QObject::tr("无法替换现有词典文件（可能正在被占用）：%1").arg(targetDbPath);
+        return false;
+    }
     if (!QFile::rename(tmpPath, targetDbPath)) {
         QFile::remove(tmpPath);
+        if (hadOld)
+            QFile::rename(backupPath, targetDbPath);
         if (error)
             *error = QObject::tr("无法保存词典数据库：%1").arg(targetDbPath);
         return false;
     }
+    QFile::remove(backupPath);
     return true;
 }
 
@@ -674,8 +734,14 @@ void DictionaryInstaller::startDownload()
     }
     QNetworkRequest req{QUrl(Dictionary::defaultDownloadUrl())};
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    req.setTransferTimeout(60000);
     m_reply = m_nam->get(req);
-    connect(m_reply, &QNetworkReply::readyRead, this, [this] { m_file.write(m_reply->readAll()); });
+    connect(m_reply, &QNetworkReply::readyRead, this, [this] {
+        const QByteArray chunk = m_reply->readAll();
+        if (!chunk.isEmpty() && m_file.write(chunk) != chunk.size()) {
+            m_reply->abort();
+        }
+    });
     connect(m_reply, &QNetworkReply::downloadProgress, this, [this](qint64 rec, qint64 tot) {
         emit progress(rec, tot, tr("正在下载本地词典…"));
     });
@@ -683,11 +749,15 @@ void DictionaryInstaller::startDownload()
         QNetworkReply* reply = m_reply;
         m_reply = nullptr;
         reply->deleteLater();
-        m_file.write(reply->readAll());
+        const QByteArray tail = reply->readAll();
+        const bool writeOk = tail.isEmpty() || m_file.write(tail) == tail.size();
         m_file.close();
-        if (m_canceled || reply->error() != QNetworkReply::NoError) {
+        if (m_canceled || !writeOk || reply->error() != QNetworkReply::NoError) {
+            const QString err = m_canceled ? QString()
+                                           : (!writeOk ? tr("写入磁盘失败：%1").arg(m_file.errorString())
+                                                       : tr("词典下载失败：%1").arg(reply->errorString()));
             m_file.remove();
-            emit finished(false, m_canceled ? QString() : tr("词典下载失败：%1").arg(reply->errorString()));
+            emit finished(false, err);
             return;
         }
         runBuild(m_file.fileName(), true);
@@ -711,19 +781,41 @@ void DictionaryInstaller::runBuild(const QString& zipPath, bool removeZipAfter)
     Dictionary::instance().close();
     const QString target = Dictionary::defaultPath();
     m_worker = QThread::create([this, zipPath, removeZipAfter, target] {
-        emit progress(0, 0, tr("正在解压词典…"));
+        QMetaObject::invokeMethod(this, [this] { emit progress(0, 0, tr("正在解压词典…")); }, Qt::QueuedConnection);
         QTemporaryDir tmp;
+        if (!tmp.isValid()) {
+            if (removeZipAfter)
+                QFile::remove(zipPath);
+            QMetaObject::invokeMethod(this, [this] { emit finished(false, tr("无法创建临时解压目录")); }, Qt::QueuedConnection);
+            return;
+        }
         QProcess tar;
         tar.start(QStringLiteral("tar"), {QStringLiteral("-xf"), zipPath, QStringLiteral("-C"), tmp.path()});
-        tar.waitForFinished(180000);
+        bool tarDone = false;
+        for (int waited = 0; waited < 180000; waited += 200) {
+            if (m_canceled) {
+                tar.kill();
+                tar.waitForFinished(2000);
+                break;
+            }
+            if (tar.waitForFinished(200)) {
+                tarDone = true;
+                break;
+            }
+        }
+        if (!tarDone && tar.state() != QProcess::NotRunning) {
+            tar.kill();
+            tar.waitForFinished(2000);
+        }
         if (removeZipAfter)
             QFile::remove(zipPath);
         if (m_canceled) {
             QMetaObject::invokeMethod(this, [this] { emit finished(false, QString()); }, Qt::QueuedConnection);
             return;
         }
-        if (tar.exitCode() != 0) {
-            const QString err = tr("词典解压失败：%1").arg(QString::fromUtf8(tar.readAllStandardError()).trimmed());
+        if (!tarDone || tar.exitStatus() != QProcess::NormalExit || tar.exitCode() != 0) {
+            const QString detail = QString::fromUtf8(tar.readAllStandardError()).trimmed();
+            const QString err = tr("词典解压失败：%1").arg(detail.isEmpty() ? tar.errorString() : detail);
             QMetaObject::invokeMethod(this, [this, err] { emit finished(false, err); }, Qt::QueuedConnection);
             return;
         }

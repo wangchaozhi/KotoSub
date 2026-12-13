@@ -42,7 +42,7 @@ int main()
         const auto merged = mergeRepeatedLines(in);
         expectEq("repeats merged", int(merged.size()), 2);
         expectEq("merged end", merged.first().end, in[4].end);
-        expectEq("merged words", int(merged.first().words.size()), 5);
+        expectEq("merged words match ja", joinWords(merged.first().words), merged.first().ja);
         QList<Segment> longRun;
         for (int i = 0; i < 10; ++i)
             longRun.append(rawSegment({QStringLiteral("あー")}, i * 1.0, 0.8));

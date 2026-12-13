@@ -75,6 +75,11 @@ QString toAss(const QList<Segment>& segments, Layout layout, const Appearance& a
     const int subSize = int(std::lround(44 * appearance.scale));
     const int alignment = appearance.top ? 8 : 2; // ASS 小键盘方位：8 顶部居中，2 底部居中
     // 中文用默认样式，双语时日文小一号放在下面
+#ifdef Q_OS_WIN
+    const QString fontName = QStringLiteral("Microsoft YaHei");
+#else
+    const QString fontName = QStringLiteral("PingFang SC");
+#endif
     QString out = QStringLiteral(
         "[Script Info]\n"
         "ScriptType: v4.00+\n"
@@ -87,14 +92,22 @@ QString toAss(const QList<Segment>& segments, Layout layout, const Appearance& a
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, "
         "Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, "
         "MarginR, MarginV, Encoding\n"
-        "Style: Default,PingFang SC,%1,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,3,1,%2,60,60,50,1\n"
+        "Style: Default,%1,%2,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,3,1,%3,60,60,50,1\n"
         "\n"
         "[Events]\n"
-        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n").arg(mainSize).arg(alignment);
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n").arg(fontName).arg(mainSize).arg(alignment);
     for (const Segment& s : segments) {
         QStringList lines = linesFor(s, layout);
-        for (QString& l : lines)
-            l.replace(QLatin1Char('\n'), QLatin1Char(' ')).replace(QLatin1Char('{'), QLatin1Char('(')).replace(QLatin1Char('}'), QLatin1Char(')'));
+        for (QString& l : lines) {
+            l.replace(QStringLiteral("\r\n"), QStringLiteral(" "))
+                .replace(QLatin1Char('\r'), QLatin1Char(' '))
+                .replace(QLatin1Char('\n'), QLatin1Char(' '))
+                .replace(QLatin1Char('{'), QLatin1Char('('))
+                .replace(QLatin1Char('}'), QLatin1Char(')'))
+                .replace(QStringLiteral("\\N"), QStringLiteral(" "))
+                .replace(QStringLiteral("\\n"), QStringLiteral(" "))
+                .replace(QStringLiteral("\\h"), QStringLiteral(" "));
+        }
         if (lines.join(QString()).trimmed().isEmpty())
             continue;
         QString text = lines.first();
@@ -110,7 +123,8 @@ bool write(const QList<Segment>& segments, const QString& path, Format format, L
 {
     QSaveFile f(path);
     if (!f.open(QIODevice::WriteOnly)) {
-        *error = QObject::tr("无法写入 %1：%2").arg(path, f.errorString());
+        if (error)
+            *error = QObject::tr("无法写入 %1：%2").arg(path, f.errorString());
         return false;
     }
     const QString text = format == Format::Ass ? toAss(segments, layout, appearance) : toSrt(segments, layout);
@@ -118,7 +132,8 @@ bool write(const QList<Segment>& segments, const QString& path, Format format, L
         f.write("\xEF\xBB\xBF"); // 部分播放器需要 BOM 才按 UTF-8 读 ASS
     f.write(text.toUtf8());
     if (!f.commit()) {
-        *error = QObject::tr("无法写入 %1：%2").arg(path, f.errorString());
+        if (error)
+            *error = QObject::tr("无法写入 %1：%2").arg(path, f.errorString());
         return false;
     }
     return true;

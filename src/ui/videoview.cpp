@@ -26,6 +26,8 @@ public:
     }
     void setRuby(const QList<RubyPart>& ruby, bool onPrimary)
     {
+        if (ruby == m_ruby && onPrimary == m_rubyOnPrimary)
+            return;
         m_ruby = ruby;
         m_rubyOnPrimary = onPrimary;
         update();

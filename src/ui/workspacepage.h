@@ -3,6 +3,7 @@
 #include "core/pipeline.h"
 #include "core/project.h"
 
+#include <QDateTime>
 #include <QElapsedTimer>
 #include <QTimer>
 #include <QWidget>
@@ -82,6 +83,13 @@ private:
     QString m_video;
     double m_duration = 0;
     bool m_processing = false;
+    bool m_retranslating = false;
+    bool m_furigana = false;
+    QDateTime m_createdAt;
+    int m_lastOverlayRow = -2;
+    QString m_lastOverlayJa;
+    bool m_lastOverlayFurigana = false;
+    bool m_lastOverlayOnPrimary = false;
     QList<TimeRange> m_coverage; // 已识别的区间
     QString m_modelId;           // 识别模型（保存进度用）
     bool m_complete = false;     // 识别、翻译、校对都做完了

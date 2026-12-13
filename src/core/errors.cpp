@@ -40,22 +40,23 @@ TaskError classifyError(const QString& message)
     auto has = [&](const char* s) { return low.contains(QLatin1String(s)); };
 
     TaskError::Kind kind = TaskError::Unknown;
-    if (has("http 404") || has("http 401") || has("http 402") || has("http 403"))
+    if (has("http 404") || has("http 401") || has("http 402") || has("http 403")
+        || has("unauthorized") || has("api key") || has("authentication") || has("insufficient balance"))
         kind = TaskError::Auth;
-    else if (has("ffmpeg") || has("ffprobe"))
-        kind = TaskError::Tool;
     else if (has("out of memory") || has("failed to allocate"))
         kind = TaskError::OutOfMemory;
-    else if (has("401") || has("403") || has("unauthorized") || has("api key") || has("authentication")
-             || has("insufficient balance") || has("402"))
-        kind = TaskError::Auth;
     else if (has("connection refused") || has("timed out") || has("timeout") || has("host not found")
              || has("network") || has("unreachable") || has("ssl"))
         kind = TaskError::Network;
-    else if (has("model"))
+    else if (has("no such file") || has("invalid data") || has("does not contain")
+             || message.contains(QStringLiteral("不存在")) || message.contains(QStringLiteral("已损坏"))
+             || message.contains(QStringLiteral("不包含音轨")))
+        kind = TaskError::Input;
+    else if (has("ffmpeg") || has("ffprobe"))
+        kind = TaskError::Tool;
+    else if (has("model") || message.contains(QStringLiteral("模型")))
         kind = TaskError::Model;
-    else if (has("no such file") || has("not found") || has("invalid data") || has("does not contain")
-             || message.contains(QStringLiteral("不存在")))
+    else if (has("not found"))
         kind = TaskError::Input;
     return makeError(kind, message);
 }

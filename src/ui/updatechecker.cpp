@@ -24,21 +24,25 @@ UpdateChecker::UpdateChecker(QObject* parent)
 
 void UpdateChecker::check(bool quiet)
 {
+    if (m_checking)
+        return;
     QSettings settings;
     const QDateTime last = settings.value(QStringLiteral("update/lastCheck")).toDateTime();
     if (quiet && last.isValid() && last.secsTo(QDateTime::currentDateTime()) < 24 * 3600)
         return;
-    settings.setValue(QStringLiteral("update/lastCheck"), QDateTime::currentDateTime());
+    m_checking = true;
 
     QNetworkRequest req(QUrl(QString::fromLatin1(kLatestRelease)));
     req.setRawHeader("Accept", "application/vnd.github+json");
-    req.setRawHeader("User-Agent", "Jimaku");
+    req.setRawHeader("User-Agent", "KotoSub");
     req.setTransferTimeout(15000);
     QNetworkReply* reply = m_nam->get(req);
     connect(reply, &QNetworkReply::finished, this, [this, reply, quiet] {
+        m_checking = false;
         reply->deleteLater();
         const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         if (status == 404) { // 还没有发布过版本
+            QSettings().setValue(QStringLiteral("update/lastCheck"), QDateTime::currentDateTime());
             if (!quiet)
                 emit upToDate();
             return;
@@ -48,6 +52,7 @@ void UpdateChecker::check(bool quiet)
                 emit failed(reply->errorString());
             return;
         }
+        QSettings().setValue(QStringLiteral("update/lastCheck"), QDateTime::currentDateTime());
         const QJsonObject o = QJsonDocument::fromJson(reply->readAll()).object();
         const QString tag = o.value(QStringLiteral("tag_name")).toString();
         if (!tag.isEmpty() && compareVersions(QStringLiteral(APP_VERSION), tag) < 0) {

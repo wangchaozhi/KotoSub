@@ -3,6 +3,8 @@
 #include "mediadecoder.h"
 
 #include <QDir>
+#include <QHash>
+#include <QMutex>
 #include <QRegularExpression>
 
 Burner::Burner(QObject* parent)
@@ -24,6 +26,10 @@ Burner::Burner(QObject* parent)
         if (t >= 0 && m_duration > 0)
             emit progress(qMin(1.0, t / m_duration));
     });
+    connect(&m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError err) {
+        if (err == QProcess::FailedToStart && !m_canceled)
+            emit finished(false, tr("启动 ffmpeg 失败：%1").arg(m_process.errorString()));
+    });
     connect(&m_process, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
         if (m_canceled) {
             emit finished(false, QString());
@@ -36,12 +42,22 @@ Burner::Burner(QObject* parent)
     });
 }
 
+Burner::~Burner()
+{
+    if (m_process.state() != QProcess::NotRunning) {
+        m_canceled = true;
+        m_process.kill();
+        m_process.waitForFinished(2000);
+    }
+}
+
 QString Burner::escapeFilterPath(const QString& path)
 {
     QString p = QDir::fromNativeSeparators(path);
     p.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
     p.replace(QLatin1Char(':'), QStringLiteral("\\:"));
-    p.replace(QLatin1Char('\''), QStringLiteral("\\'"));
+    // FFmpeg 单引号字符串内不支持 \'，需用 '\'' 闭合重开
+    p.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
     return p;
 }
 
@@ -50,15 +66,35 @@ bool Burner::supportsHardSubtitles()
     const QString ffmpeg = MediaDecoder::findTool(QStringLiteral("ffmpeg"));
     if (ffmpeg.isEmpty())
         return false;
+    static QMutex cacheMutex;
+    static QHash<QString, bool> cache;
+    {
+        QMutexLocker lock(&cacheMutex);
+        const auto it = cache.constFind(ffmpeg);
+        if (it != cache.cend())
+            return *it;
+    }
     QProcess p;
     p.start(ffmpeg, {QStringLiteral("-hide_banner"), QStringLiteral("-filters")});
-    p.waitForFinished(10000);
+    if (!p.waitForFinished(10000)) {
+        p.kill();
+        p.waitForFinished(2000);
+        return false;
+    }
     static const QRegularExpression re(QStringLiteral("\\ssubtitles\\s"));
-    return re.match(QString::fromUtf8(p.readAllStandardOutput())).hasMatch();
+    const bool ok = re.match(QString::fromUtf8(p.readAllStandardOutput())).hasMatch();
+    QMutexLocker lock(&cacheMutex);
+    cache.insert(ffmpeg, ok);
+    return ok;
 }
 
 void Burner::run(const QStringList& args, double duration)
 {
+    if (m_process.state() != QProcess::NotRunning) {
+        m_canceled = true;
+        m_process.kill();
+        m_process.waitForFinished(2000);
+    }
     m_duration = duration;
     m_canceled = false;
     m_log.clear();
@@ -73,27 +109,55 @@ void Burner::run(const QStringList& args, double duration)
 QStringList Burner::videoEncoderArgs(const QString& video)
 {
     const QString ffmpeg = MediaDecoder::findTool(QStringLiteral("ffmpeg"));
-    QProcess p;
-    p.start(ffmpeg, {QStringLiteral("-hide_banner"), QStringLiteral("-encoders")});
-    p.waitForFinished(10000);
-    const QString encoders = QString::fromUtf8(p.readAllStandardOutput());
+    if (ffmpeg.isEmpty())
+        return {QStringLiteral("-c:v"), QStringLiteral("libx264"), QStringLiteral("-preset"), QStringLiteral("veryfast"),
+                QStringLiteral("-crf"), QStringLiteral("20")};
 #ifdef Q_OS_MACOS
+    static QMutex encMutex;
+    static QHash<QString, bool> vtCache;
+    bool hasVt = false;
+    {
+        QMutexLocker lock(&encMutex);
+        const auto it = vtCache.constFind(ffmpeg);
+        if (it != vtCache.cend()) {
+            hasVt = *it;
+        } else {
+            lock.unlock();
+            QProcess p;
+            p.start(ffmpeg, {QStringLiteral("-hide_banner"), QStringLiteral("-encoders")});
+            if (!p.waitForFinished(10000)) {
+                p.kill();
+                p.waitForFinished(2000);
+            } else {
+                hasVt = QString::fromUtf8(p.readAllStandardOutput()).contains(QLatin1String(" h264_videotoolbox "));
+            }
+            QMutexLocker relock(&encMutex);
+            vtCache.insert(ffmpeg, hasVt);
+        }
+    }
     // Apple 芯片的硬件编码：长视频重新编码快好几倍。码率跟原视频一致，画质基本不损失
-    if (encoders.contains(QLatin1String(" h264_videotoolbox "))) {
-        QProcess probe;
-        probe.start(MediaDecoder::findTool(QStringLiteral("ffprobe")),
-                    {QStringLiteral("-v"), QStringLiteral("error"), QStringLiteral("-select_streams"), QStringLiteral("v:0"),
-                     QStringLiteral("-show_entries"), QStringLiteral("stream=bit_rate"), QStringLiteral("-of"), QStringLiteral("csv=p=0"),
-                     video});
-        probe.waitForFinished(10000);
-        qint64 bitrate = QString::fromUtf8(probe.readAllStandardOutput()).trimmed().toLongLong();
+    if (hasVt) {
+        qint64 bitrate = 0;
+        const QString ffprobe = MediaDecoder::findTool(QStringLiteral("ffprobe"));
+        if (!ffprobe.isEmpty()) {
+            QProcess probe;
+            probe.start(ffprobe,
+                        {QStringLiteral("-v"), QStringLiteral("error"), QStringLiteral("-select_streams"), QStringLiteral("v:0"),
+                         QStringLiteral("-show_entries"), QStringLiteral("stream=bit_rate"), QStringLiteral("-of"),
+                         QStringLiteral("csv=p=0"), video});
+            if (!probe.waitForFinished(10000)) {
+                probe.kill();
+                probe.waitForFinished(2000);
+            } else {
+                bitrate = QString::fromUtf8(probe.readAllStandardOutput()).trimmed().toLongLong();
+            }
+        }
         if (bitrate <= 0)
             bitrate = 6000000;
         return {QStringLiteral("-c:v"), QStringLiteral("h264_videotoolbox"), QStringLiteral("-b:v"), QString::number(bitrate)};
     }
 #else
     Q_UNUSED(video);
-    Q_UNUSED(encoders);
 #endif
     return {QStringLiteral("-c:v"), QStringLiteral("libx264"), QStringLiteral("-preset"), QStringLiteral("veryfast"),
             QStringLiteral("-crf"), QStringLiteral("20")};

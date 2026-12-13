@@ -26,6 +26,7 @@ struct TaskItem {
     double progress = 0; // 0..1
     QString detail;      // 失败原因或完成摘要
     QDateTime createdAt = QDateTime::currentDateTime();
+    QString modelId;
 };
 
 // 首页：自适应拖放区 + 历史记录与任务队列。拖放事件由 MainWindow 统一处理
@@ -89,6 +90,7 @@ private:
     QPushButton* m_batchDelBtn;
     QListWidget* m_historyList;
     QList<ProjectSummary> m_history;
+    int m_historyGen = 0;
 
     // 任务队列页
     QLabel* m_queueSummary;

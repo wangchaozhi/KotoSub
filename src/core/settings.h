@@ -25,13 +25,21 @@ TranslateProvider provider(const QString& id); // 找不到时返回 DeepSeek
 QString providerId();
 void setProviderId(const QString& id);
 QString baseUrl();   // 当前服务的接口地址（用户改过就用改过的）
+QString baseUrl(const QString& id);
 void setBaseUrl(const QString& url);
+void setBaseUrl(const QString& id, const QString& url);
 QString modelName();
+QString modelName(const QString& id);
 void setModelName(const QString& model);
+void setModelName(const QString& id, const QString& model);
 int parallel();                    // 当前服务的同时请求数（1～16）
+int parallel(const QString& id);
 void setParallel(int n);
+void setParallel(const QString& id, int n);
 QString reasoningEffort();         // 当前服务的推理强度：空 / minimal / low / none
+QString reasoningEffort(const QString& id);
 void setReasoningEffort(const QString& effort);
+void setReasoningEffort(const QString& id, const QString& effort);
 
 QString asrModel();
 void setAsrModel(const QString& id);

@@ -46,6 +46,7 @@ private:
 
     QList<Segment> m_segments;
     QHash<int, int> m_rowOfId;
+    mutable QHash<QString, QString> m_furiganaCache;
     bool m_editable = true;
     bool m_furigana = false;
     QUndoStack* m_undo = nullptr;

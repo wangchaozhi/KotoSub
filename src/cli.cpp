@@ -49,7 +49,7 @@ int runCli(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
     QCommandLineParser p;
-    p.setApplicationDescription(QStringLiteral("Jimaku：日语视频 → 中日双语字幕"));
+    p.setApplicationDescription(QStringLiteral("KotoSub：日语视频 → 中日双语字幕"));
     p.addHelpOption();
     p.addOption({QStringLiteral("cli"), QStringLiteral("无界面运行")});
     p.addOption({{QStringLiteral("o"), QStringLiteral("output")}, QStringLiteral("输出文件（默认与视频同目录）"), QStringLiteral("path")});
@@ -97,7 +97,7 @@ int runCli(int argc, char** argv)
         if (p.isSet(QStringLiteral("no-cache")))
             o.translator.cacheDir.clear();
         if (o.translator.apiKey.isEmpty() && Settings::provider(Settings::providerId()).needsKey) {
-            err(QCoreApplication::translate("cli", "没有 %1 的 API key：在程序设置里填写，或设置环境变量 JIMAKU_API_KEY")
+            err(QCoreApplication::translate("cli", "没有 %1 的 API key：在程序设置里填写，或设置环境变量 KOTOSUB_API_KEY")
                     .arg(Settings::provider(Settings::providerId()).label));
             return 1;
         }
@@ -164,6 +164,7 @@ int runCli(int argc, char** argv)
                                                     {QStringLiteral("error"), r.review.error}}},
             {QStringLiteral("usage"), QJsonObject{{QStringLiteral("prompt_tokens"), r.usage.promptTokens},
                                                    {QStringLiteral("completion_tokens"), r.usage.completionTokens},
+                                                   {QStringLiteral("cached_tokens"), r.usage.cachedTokens},
                                                    {QStringLiteral("requests"), r.usage.requests},
                                                    {QStringLiteral("cache_hits"), r.usage.cacheHits},
                                                    {QStringLiteral("rate_limited"), r.usage.rateLimited}}},

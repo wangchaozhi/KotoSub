@@ -13,34 +13,38 @@ QList<Segment> parseSrt(const QString& text)
 {
     static const QRegularExpression timing(
         QStringLiteral("(\\d+):(\\d+):(\\d+)[,.](\\d+)\\s*-->\\s*(\\d+):(\\d+):(\\d+)[,.](\\d+)"));
+    static const QRegularExpression blockSep(QStringLiteral("\\n\\s*\\n"));
+    static const QRegularExpression htmlTag(QStringLiteral("<[^>]+>"));
     auto seconds = [](const QRegularExpressionMatch& m, int i) {
         return m.captured(i).toInt() * 3600 + m.captured(i + 1).toInt() * 60 + m.captured(i + 2).toInt()
                + m.captured(i + 3).leftJustified(3, QLatin1Char('0')).left(3).toInt() / 1000.0;
     };
     QString normalized = text;
     normalized.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    normalized.replace(QLatin1Char('\r'), QLatin1Char('\n'));
     if (normalized.startsWith(QChar(0xFEFF)))
         normalized.remove(0, 1);
     QList<Segment> out;
-    for (const QString& block : normalized.split(QRegularExpression(QStringLiteral("\\n\\s*\\n")), Qt::SkipEmptyParts)) {
+    for (const QString& block : normalized.split(blockSep, Qt::SkipEmptyParts)) {
         const QStringList lines = block.split(QLatin1Char('\n'));
         int t = -1;
+        QRegularExpressionMatch m;
         for (int i = 0; i < lines.size() && i < 2; ++i) {
-            if (timing.match(lines[i]).hasMatch()) {
+            m = timing.match(lines[i]);
+            if (m.hasMatch()) {
                 t = i;
                 break;
             }
         }
         if (t < 0)
             continue;
-        const auto m = timing.match(lines[t]);
         Segment s;
         s.start = seconds(m, 1);
         s.end = seconds(m, 5);
         QStringList body;
         for (int i = t + 1; i < lines.size(); ++i) {
             QString l = lines[i].trimmed();
-            l.remove(QRegularExpression(QStringLiteral("<[^>]+>"))); // <i> <font> 等标签
+            l.remove(htmlTag); // <i> <font> 等标签
             if (!l.isEmpty())
                 body << l;
         }
@@ -56,12 +60,14 @@ bool readFile(const QString& path, QList<Segment>* segments, QString* error)
 {
     QFile f(path);
     if (!f.open(QIODevice::ReadOnly)) {
-        *error = QObject::tr("无法读取 %1：%2").arg(path, f.errorString());
+        if (error)
+            *error = QObject::tr("无法读取 %1：%2").arg(path, f.errorString());
         return false;
     }
     *segments = parseSrt(QString::fromUtf8(f.readAll()));
     if (segments->isEmpty()) {
-        *error = QObject::tr("没有读到字幕（目前支持 UTF-8 编码的 SRT）：%1").arg(path);
+        if (error)
+            *error = QObject::tr("没有读到字幕（目前支持 UTF-8 编码的 SRT）：%1").arg(path);
         return false;
     }
     return true;

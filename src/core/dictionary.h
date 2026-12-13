@@ -4,6 +4,7 @@
 #include <QList>
 #include <QObject>
 #include <QPointer>
+#include <QReadWriteLock>
 #include <QString>
 #include <QStringList>
 #include <atomic>
@@ -60,7 +61,7 @@ public:
                               const std::atomic_bool* cancel = nullptr, QString* error = nullptr);
 
 private:
-    QString m_connName;
+    mutable QReadWriteLock m_lock;
     QString m_path;
     QString m_title;
     int m_entryCount = 0;

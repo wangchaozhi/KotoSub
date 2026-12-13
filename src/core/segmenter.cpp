@@ -89,9 +89,12 @@ int bestSplit(const QList<Word>& words, int maxChars)
     int best = -1;
     double bestScore = -1;
     const int total = lengthOf(words, 0, words.size());
+    int left = 0;
     for (int j = 1; j < words.size(); ++j) {
-        const int left = lengthOf(words, 0, j);
-        if (left < 3 || left > maxChars)
+        left += visibleLength(words[j - 1].text);
+        if (left > maxChars)
+            break;
+        if (left < 3)
             continue;
         const Word& prev = words[j - 1];
         const Word& next = words[j];
@@ -117,9 +120,11 @@ int bestSplit(const QList<Word>& words, int maxChars)
 // （ステ|ージ）；实在没有才切在最后一个词前
 int hardSplit(const QList<Word>& words, const SegmenterOptions& o)
 {
+    int left = lengthOf(words, 0, words.size());
     for (int j = words.size() - 1; j >= 1; --j) {
+        left -= visibleLength(words[j].text);
         const QString r = words[j].text.trimmed();
-        if (lengthOf(words, 0, j) <= o.maxChars && !r.isEmpty() && !kNoLineStart.contains(r.front()))
+        if (left <= o.maxChars && !r.isEmpty() && !kNoLineStart.contains(r.front()))
             return j;
     }
     return words.size() - 1;

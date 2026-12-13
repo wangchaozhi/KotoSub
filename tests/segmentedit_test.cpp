@@ -88,6 +88,28 @@ int main()
     sortByStart(&list);
     check("sorted by start, ids kept", list[0].id == 2 && list[1].id == 1);
 
+    // 合并：只有一边有 words 时必须清空，避免残留旧词表
+    Segment halfA = s;
+    Segment halfB = y;
+    halfB.words.clear();
+    const Segment mergedHalf = merge(halfA, halfB);
+    check("merge half words cleared", mergedHalf.words.isEmpty());
+
+    // 重复行合并保持 joinWords(words) == ja
+    Segment rep1;
+    rep1.start = 1;
+    rep1.end = 2;
+    rep1.ja = QStringLiteral("うん");
+    rep1.words = {{1, 2, QStringLiteral("うん")}};
+    Segment rep2 = rep1;
+    rep2.start = 2.1;
+    rep2.end = 3.0;
+    rep2.words = {{2.1, 3.0, QStringLiteral("うん")}};
+    const QList<Segment> mergedRep = mergeRepeatedLines({rep1, rep2});
+    expectEq("mergeRepeatedLines count", int(mergedRep.size()), 1);
+    expectEq("mergeRepeatedLines words match ja", joinWords(mergedRep[0].words), mergedRep[0].ja);
+    check("mergeRepeatedLines extends end", std::abs(mergedRep[0].end - 3.0) < 1e-9);
+
     std::printf("%d failure(s)\n", g_failures);
     return g_failures;
 }

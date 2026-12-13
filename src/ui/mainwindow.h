@@ -8,6 +8,7 @@
 class QAction;
 class QStackedWidget;
 class QSystemTrayIcon;
+class QTimer;
 class UpdateChecker;
 class WorkspacePage;
 
@@ -59,5 +60,7 @@ private:
     int m_activeTask = -1;
     QString m_activeStage;
     bool m_batch = false;
+    bool m_manualUpdatePending = false;
+    QTimer* m_queueTimer = nullptr;
     class DictionaryDownloader* m_dictDownload = nullptr;
 };

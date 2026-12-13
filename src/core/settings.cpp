@@ -5,7 +5,6 @@
 
 #include <QCoreApplication>
 #include <QDir>
-#include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
@@ -14,18 +13,14 @@
 #include <QSaveFile>
 #include <QSettings>
 #include <QStandardPaths>
-#include <QTimer>
-#include <cstdio>
 
 namespace Settings {
 
 namespace {
 
-const QString kService = QStringLiteral("Jimaku");
-
-QString providerKey(const char* name)
+QString providerKeyFor(const QString& id, const char* name)
 {
-    return QStringLiteral("translate/%1/%2").arg(providerId(), QLatin1String(name));
+    return QStringLiteral("translate/%1/%2").arg(id, QLatin1String(name));
 }
 
 } // namespace
@@ -67,44 +62,84 @@ void setProviderId(const QString& id)
     QSettings().setValue(QStringLiteral("translate/provider"), id);
 }
 
+QString baseUrl(const QString& id)
+{
+    return QSettings().value(providerKeyFor(id, "baseUrl"), provider(id).baseUrl).toString();
+}
+
 QString baseUrl()
 {
-    return QSettings().value(providerKey("baseUrl"), provider(providerId()).baseUrl).toString();
+    return baseUrl(providerId());
+}
+
+void setBaseUrl(const QString& id, const QString& url)
+{
+    QSettings().setValue(providerKeyFor(id, "baseUrl"), url.trimmed());
 }
 
 void setBaseUrl(const QString& url)
 {
-    QSettings().setValue(providerKey("baseUrl"), url.trimmed());
+    setBaseUrl(providerId(), url);
+}
+
+QString modelName(const QString& id)
+{
+    return QSettings().value(providerKeyFor(id, "model"), provider(id).model).toString();
 }
 
 QString modelName()
 {
-    return QSettings().value(providerKey("model"), provider(providerId()).model).toString();
+    return modelName(providerId());
+}
+
+void setModelName(const QString& id, const QString& model)
+{
+    QSettings().setValue(providerKeyFor(id, "model"), model.trimmed());
 }
 
 void setModelName(const QString& model)
 {
-    QSettings().setValue(providerKey("model"), model.trimmed());
+    setModelName(providerId(), model);
+}
+
+int parallel(const QString& id)
+{
+    return qBound(1, QSettings().value(providerKeyFor(id, "parallel"), provider(id).parallel).toInt(), 16);
 }
 
 int parallel()
 {
-    return qBound(1, QSettings().value(providerKey("parallel"), provider(providerId()).parallel).toInt(), 16);
+    return parallel(providerId());
+}
+
+void setParallel(const QString& id, int n)
+{
+    QSettings().setValue(providerKeyFor(id, "parallel"), qBound(1, n, 16));
 }
 
 void setParallel(int n)
 {
-    QSettings().setValue(providerKey("parallel"), qBound(1, n, 16));
+    setParallel(providerId(), n);
+}
+
+QString reasoningEffort(const QString& id)
+{
+    return QSettings().value(providerKeyFor(id, "reasoning"), provider(id).reasoningEffort).toString();
 }
 
 QString reasoningEffort()
 {
-    return QSettings().value(providerKey("reasoning"), provider(providerId()).reasoningEffort).toString();
+    return reasoningEffort(providerId());
+}
+
+void setReasoningEffort(const QString& id, const QString& effort)
+{
+    QSettings().setValue(providerKeyFor(id, "reasoning"), effort);
 }
 
 void setReasoningEffort(const QString& effort)
 {
-    QSettings().setValue(providerKey("reasoning"), effort);
+    setReasoningEffort(providerId(), effort);
 }
 
 QString asrModel()
@@ -357,9 +392,14 @@ bool setApiKey(const QString& providerId, const QString& key, QString* error)
     const QString path = keysFilePath();
     QDir().mkpath(QFileInfo(path).absolutePath());
     QSaveFile f(path);
-    if (!f.open(QIODevice::WriteOnly)
-        || f.write(QJsonDocument(obj).toJson(QJsonDocument::Indented)) < 0
-        || !f.commit()) {
+    if (!f.open(QIODevice::WriteOnly)) {
+        if (error)
+            *error = QObject::tr("无法保存密钥配置文件：%1").arg(f.errorString());
+        return false;
+    }
+    // 在 commit 之前先收紧权限为仅当前用户可读可写，避免落盘瞬间出现 0644 可读窗口
+    f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    if (f.write(QJsonDocument(obj).toJson(QJsonDocument::Indented)) < 0 || !f.commit()) {
         if (error)
             *error = QObject::tr("无法保存密钥配置文件：%1").arg(f.errorString());
         return false;
@@ -388,6 +428,7 @@ TranslatorConfig translatorConfig()
         c.localDictMode = true;
     } else if (providerId() == QLatin1String("local")) {
         c.localLlmModelPath = LocalLlm::modelPath(modelName());
+        c.batchSize = 20; // 本地小模型上下文和指令遵循有限，用较小批次
     }
     c.cacheDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + QStringLiteral("/translate");
     return c;

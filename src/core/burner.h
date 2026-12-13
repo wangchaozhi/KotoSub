@@ -9,6 +9,7 @@ class Burner : public QObject {
     Q_OBJECT
 public:
     explicit Burner(QObject* parent = nullptr);
+    ~Burner() override;
 
     // 当前 ffmpeg 是否有 subtitles 滤镜（Homebrew 默认的 ffmpeg 没有 libass）
     static bool supportsHardSubtitles();

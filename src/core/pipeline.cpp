@@ -63,6 +63,7 @@ void Pipeline::start(const PipelineOptions& options)
 void Pipeline::retranslate(const QList<Segment>& segments, const TranslatorConfig& config)
 {
     launch([this, segments, config] {
+        SleepGuard awake(tr("KotoSub 正在翻译字幕"));
         emit stageChanged(Translating);
         emit progressChanged(0);
         PipelineResult result;
@@ -96,7 +97,7 @@ void Pipeline::prioritize(double seconds)
 
 void Pipeline::runAll(const PipelineOptions& o)
 {
-    SleepGuard awake(tr("Jimaku 正在生成字幕"));
+    SleepGuard awake(tr("KotoSub 正在生成字幕"));
     // 各阶段在总进度里的占比
     const double wDecode = 0.02, wLoad = 0.03;
     const double wAsr = o.translate ? 0.8 : 0.95;
@@ -122,6 +123,10 @@ void Pipeline::runAll(const PipelineOptions& o)
     }
     result.decodeSeconds = timer.restart() / 1000.0;
     emit durationKnown(result.mediaDuration);
+    if (m_cancel) {
+        emit canceled();
+        return;
+    }
 
     // 2. 加载模型（已加载则直接复用）
     enter(LoadingModel);
@@ -132,6 +137,10 @@ void Pipeline::runAll(const PipelineOptions& o)
     }
     result.loadSeconds = timer.restart() / 1000.0;
     m_transcriber->setDecoding(o.decoding);
+    if (m_cancel) {
+        emit canceled();
+        return;
+    }
 
     // 3. 分段识别 + 断句 + 翻译同时进行
     enter(Transcribing);
@@ -182,6 +191,8 @@ void Pipeline::runAll(const PipelineOptions& o)
     };
     auto submit = [&](bool flush) {
         if (!o.translate || stopped || pending.isEmpty())
+            return;
+        if (!flush && pending.size() < batch + slack + ctx)
             return;
         std::sort(pending.begin(), pending.end(), [&](int a, int b) { return all[a].start < all[b].start; });
         const QList<int> order = sortedIds();

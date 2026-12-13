@@ -24,9 +24,9 @@ struct TranslatorConfig {
     QString reasoningEffort;       // 非空时随请求发送 reasoning_effort（如 low）；服务不支持时自动去掉
     bool localDictMode = false;    // 本地词典直译（离线草稿，不调网络接口）
     QString localLlmModelPath;     // 非空时自动启动本地 llama-server 加载该 GGUF 模型
-    int batchSize = 25;   // 每批行数；边识别边翻译时第一批用 firstBatchSize，字幕更快出现译文
+    int batchSize = 40;   // 每批行数；边识别边翻译时第一批用 firstBatchSize，字幕更快出现译文
     int firstBatchSize = 10;
-    int contextLines = 3; // 每批前后各附几句原文帮助理解（不翻译）
+    int contextLines = 2; // 每批前后各附几句原文帮助理解（不翻译）
     int parallel = 4;     // 同时进行的请求数
     int maxRetries = 3;          // 网络错误、5xx 的重试次数
     int maxRateLimitRetries = 6; // 被限速（429）时的重试次数：按服务端给的等待时间等，不拆批
@@ -54,8 +54,9 @@ struct ReviewOutcome {
 struct TranslateUsage {
     qint64 promptTokens = 0;
     qint64 completionTokens = 0;
+    qint64 cachedTokens = 0; // 命中服务端前缀缓存的输入 token（费用通常为 10%–50%）
     int requests = 0;   // 实际发出的请求
-    int cacheHits = 0;  // 命中缓存、没有发请求的次数
+    int cacheHits = 0;  // 命中本地缓存、没有发请求的次数
     int rateLimited = 0; // 被限速（429）的次数
 };
 
@@ -91,7 +92,8 @@ public:
     // 长视频识别到一半就先提取一次，之后的翻译都带上这份术语表
     // asr 非空时同时收集反复出现的专有名词识别错误（错误写法 → 正确写法）
     QList<QPair<QString, QString>> extractTerms(const QList<Segment>& lines, const std::atomic_bool* cancel,
-                                                QString* error = nullptr, QList<QPair<QString, QString>>* asr = nullptr);
+                                                QString* error = nullptr, QList<QPair<QString, QString>>* asr = nullptr,
+                                                QString* summary = nullptr, bool* fatalOut = nullptr);
     // 追加到术语表（线程安全），之后的翻译请求都会带上
     void addTerms(const QList<QPair<QString, QString>>& terms);
     QList<QPair<QString, QString>> terms() const;
@@ -134,8 +136,8 @@ public:
     QJsonArray buildMessages(const QStringList& lines, const QStringList& before, const QStringList& after) const;
 
 private:
-    // RateLimited：429，按 Retry-After 等待后重试；重试完仍被限速就保留未翻译状态，不拆成更多请求
-    enum class Result { Ok, Retryable, RateLimited, Fatal, Canceled };
+    // RateLimited：429，按 Retry-After 等待后重试；ParseError：条数或格式不符，可对半拆批；Retryable：5xx/超时，不拆批
+    enum class Result { Ok, ParseError, Retryable, RateLimited, Fatal, Canceled };
     // 发一次请求；fresh = 不读缓存（上次的回复不可用时）
     Result post(const QJsonArray& messages, double temperature, QString* content, QString* error,
                 const std::atomic_bool* cancel, bool fresh = false);
@@ -163,6 +165,7 @@ private:
     TranslatorConfig m_config;
     std::atomic<qint64> m_promptTokens{0};
     std::atomic<qint64> m_completionTokens{0};
+    std::atomic<qint64> m_cachedTokens{0};
     std::atomic_int m_requests{0};
     std::atomic_int m_cacheHits{0};
     std::atomic_int m_rateLimited{0};

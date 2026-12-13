@@ -66,6 +66,9 @@ MainWindow::MainWindow(QWidget* parent)
     QAction* prefs = file->addAction(tr("设置…"), this, &MainWindow::openSettings);
     prefs->setShortcut(QKeySequence::Preferences);
     prefs->setMenuRole(QAction::PreferencesRole); // macOS 放到应用菜单里
+    QAction* quit = file->addAction(tr("退出 KotoSub"), this, &MainWindow::quitApp);
+    quit->setShortcut(QKeySequence::Quit);
+    quit->setMenuRole(QAction::QuitRole); // 确保 macOS ⌘Q 走 quitApp() 而非被托盘拦截
 
     auto* editMenu = menuBar()->addMenu(tr("编辑"));
     QAction* undo = m_workspace->undoStack()->createUndoAction(this, tr("撤销"));
@@ -77,9 +80,33 @@ MainWindow::MainWindow(QWidget* parent)
 
     // 检查更新：启动时自动（一天一次，静默），菜单栏、托盘、设置里均可手动触发
     m_updates = new UpdateChecker(this);
-    connect(m_updates, &UpdateChecker::updateAvailable, this, [this](const QString& v, const QString& url, const QString&) {
+    connect(m_updates, &UpdateChecker::updateAvailable, this, [this](const QString& v, const QString& url, const QString& notes) {
         m_drop->showUpdate(v, url);
+        if (!m_manualUpdatePending)
+            return;
+        m_manualUpdatePending = false;
+        QString msg = tr("发现新版本 %1（当前 %2），是否前往下载？").arg(v, QStringLiteral(APP_VERSION));
+        if (!notes.isEmpty())
+            msg += QStringLiteral("\n\n") + notes.left(320);
+        if (QMessageBox::question(this, tr("检查更新"), msg) == QMessageBox::Yes)
+            QDesktopServices::openUrl(QUrl(url));
     });
+    connect(m_updates, &UpdateChecker::upToDate, this, [this] {
+        if (!m_manualUpdatePending)
+            return;
+        m_manualUpdatePending = false;
+        QMessageBox::information(this, tr("检查更新"), tr("当前已是最新版本（v%1）").arg(QStringLiteral(APP_VERSION)));
+    });
+    connect(m_updates, &UpdateChecker::failed, this, [this](const QString& e) {
+        if (!m_manualUpdatePending)
+            return;
+        m_manualUpdatePending = false;
+        QMessageBox::warning(this, tr("检查更新"), tr("检查失败：%1").arg(e));
+    });
+    m_queueTimer = new QTimer(this);
+    m_queueTimer->setSingleShot(true);
+    m_queueTimer->setInterval(1200);
+    connect(m_queueTimer, &QTimer::timeout, this, &MainWindow::startNextInQueue);
     auto* help = menuBar()->addMenu(tr("帮助"));
     help->addAction(tr("检查更新…"), this, &MainWindow::checkUpdatesManual);
     QTimer::singleShot(3000, m_updates, [this] { m_updates->check(true); });
@@ -214,7 +241,7 @@ MainWindow::MainWindow(QWidget* parent)
                                 tr("%1（%2 行）").arg(QFileInfo(m_currentFile).fileName()).arg(r.segments.size()),
                                 QSystemTrayIcon::Information, 4000);
         }
-        QTimer::singleShot(1200, this, &MainWindow::startNextInQueue);
+        m_queueTimer->start();
     });
     connect(m_pipeline, &Pipeline::failed, this, [this](const TaskError& e) {
         m_retranslating = false;
@@ -233,9 +260,10 @@ MainWindow::MainWindow(QWidget* parent)
                                 tr("%1：%2").arg(QFileInfo(m_currentFile).fileName(), e.message),
                                 QSystemTrayIcon::Warning, 5000);
         }
-        QTimer::singleShot(1200, this, &MainWindow::startNextInQueue);
+        m_queueTimer->start();
     });
     connect(m_pipeline, &Pipeline::canceled, this, [this] {
+        m_queueTimer->stop();
         if (m_retranslating) {
             m_retranslating = false;
             m_workspace->setRetranslating(false);
@@ -304,6 +332,7 @@ void MainWindow::closeEvent(QCloseEvent* event)
     if (m_tray)
         m_tray->hide();
     event->accept();
+    qApp->quit();
 }
 
 void MainWindow::setupTray()
@@ -359,23 +388,7 @@ void MainWindow::quitApp()
 
 void MainWindow::checkUpdatesManual()
 {
-    auto* box = new QObject(this);
-    connect(m_updates, &UpdateChecker::updateAvailable, box, [this, box](const QString& v, const QString& url, const QString& notes) {
-        box->deleteLater();
-        QString msg = tr("发现新版本 %1（当前 %2），是否前往下载？").arg(v, QStringLiteral(APP_VERSION));
-        if (!notes.isEmpty())
-            msg += QStringLiteral("\n\n") + notes.left(320);
-        if (QMessageBox::question(this, tr("检查更新"), msg) == QMessageBox::Yes)
-            QDesktopServices::openUrl(QUrl(url));
-    });
-    connect(m_updates, &UpdateChecker::upToDate, box, [this, box] {
-        box->deleteLater();
-        QMessageBox::information(this, tr("检查更新"), tr("当前已是最新版本（v%1）").arg(QStringLiteral(APP_VERSION)));
-    });
-    connect(m_updates, &UpdateChecker::failed, box, [this, box](const QString& e) {
-        box->deleteLater();
-        QMessageBox::warning(this, tr("检查更新"), tr("检查失败：%1").arg(e));
-    });
+    m_manualUpdatePending = true;
     m_updates->check(false);
 }
 
@@ -470,6 +483,7 @@ void MainWindow::openHistory(const QString& video, const QString& modelId, bool 
         startFiles({video});
         return;
     }
+    m_queueTimer->stop();
     if (forceRestart) {
         Project::remove(video);
         startFiles({video});
@@ -508,13 +522,16 @@ void MainWindow::startNextInQueue()
             return;
         }
         const QString path = m_tasks[nextIdx].path;
-        if (m_batch && Project::load(path, Settings::asrModel()).complete) {
+        const QString curModel = Settings::asrModel();
+        if (m_batch && Project::load(path, curModel).complete) {
+            m_tasks[nextIdx].modelId = curModel;
             m_tasks[nextIdx].status = TaskItem::Done;
             m_tasks[nextIdx].detail = tr("已处理过（自动跳过）");
             continue;
         }
         m_activeTask = nextIdx;
         m_activeStage = tr("准备中…");
+        m_tasks[nextIdx].modelId = curModel;
         m_tasks[nextIdx].status = TaskItem::Running;
         m_tasks[nextIdx].stage = m_activeStage;
         m_tasks[nextIdx].progress = 0;
@@ -533,6 +550,7 @@ void MainWindow::importSubtitles()
 {
     if (m_pipeline->isRunning())
         return;
+    m_queueTimer->stop();
     const QString srt = QFileDialog::getOpenFileName(this, tr("导入字幕"), QString(), tr("SRT 字幕 (*.srt)"));
     if (srt.isEmpty())
         return;

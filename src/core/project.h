@@ -26,6 +26,7 @@ struct Project {
     QString video;          // 绝对路径
     qint64 size = 0;        // 文件大小 + 修改时间：视频换了就不再沿用
     QDateTime modified;
+    QDateTime createdAt;    // 任务首次创建时间，避免每次保存重读旧 JSON
     QString model;          // 识别模型；换了模型也不沿用
     double duration = 0;
     QList<TimeRange> covered;   // 已识别的区间

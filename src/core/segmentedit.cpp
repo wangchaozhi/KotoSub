@@ -126,6 +126,8 @@ Segment merge(const Segment& a, const Segment& b)
     // 两行都有词级时间才拼起来（只有一半的话拆分时会对不上原文）
     if (!a.words.isEmpty() && !b.words.isEmpty())
         m.words = a.words + b.words;
+    else
+        m.words.clear();
     m.jaOriginal.clear();
     m.zhOriginal.clear();
     return m;

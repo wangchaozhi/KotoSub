@@ -13,6 +13,7 @@ class ModelDownloadDialog : public QDialog {
 public:
     ModelDownloadDialog(const QString& modelId, QWidget* parent = nullptr);
     int exec() override;
+    void reject() override;
 
 private:
     QString m_modelId;
@@ -27,6 +28,7 @@ class LocalLlmDownloadDialog : public QDialog {
 public:
     LocalLlmDownloadDialog(const QString& modelId, QWidget* parent = nullptr);
     int exec() override;
+    void reject() override;
 
 private:
     QString m_modelId;

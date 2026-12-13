@@ -13,6 +13,7 @@
 class QNetworkAccessManager;
 class QNetworkReply;
 class QProcess;
+class QThread;
 
 // 内置本地翻译模型（GGUF 格式，由 llama-server 加载运行，走 Metal / Vulkan / CPU）
 struct LocalLlmModel {
@@ -77,9 +78,12 @@ public:
 
 private:
     LocalLlmServer() = default;
-    bool checkHealth(int port) const;
+    static bool checkHealth(QNetworkAccessManager* nam, int port);
+    void ensureThreadLocked();
+    void stopProcessLocked();
 
     mutable QMutex m_mutex;
+    std::unique_ptr<QThread> m_procThread;
     std::unique_ptr<QProcess> m_proc;
     QString m_loadedModel;
     int m_port = 0;

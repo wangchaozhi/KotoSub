@@ -179,8 +179,15 @@ QVariant SubtitleModel::data(const QModelIndex& index, int role) const
     if (!index.isValid() || index.row() >= m_segments.size())
         return {};
     const Segment& s = m_segments[index.row()];
-    if (role == Qt::DisplayRole && index.column() == Japanese && m_furigana)
-        return Furigana::toBracketText(FuriganaTagger::instance().annotate(s.ja));
+    if (role == Qt::DisplayRole && index.column() == Japanese && m_furigana) {
+        auto it = m_furiganaCache.constFind(s.ja);
+        if (it == m_furiganaCache.cend()) {
+            if (m_furiganaCache.size() > 8192)
+                m_furiganaCache.clear();
+            it = m_furiganaCache.insert(s.ja, Furigana::toBracketText(FuriganaTagger::instance().annotate(s.ja)));
+        }
+        return *it;
+    }
     if (role == Qt::DisplayRole || role == Qt::EditRole) {
         switch (index.column()) {
         case Time:
@@ -216,18 +223,57 @@ QVariant SubtitleModel::data(const QModelIndex& index, int role) const
 
 bool SubtitleModel::setData(const QModelIndex& index, const QVariant& value, int role)
 {
-    if (role != Qt::EditRole || !index.isValid())
+    if (role != Qt::EditRole || !index.isValid() || index.row() < 0 || index.row() >= m_segments.size())
         return false;
-    QList<Segment> after = m_segments;
-    Segment& s = after[index.row()];
+    const int row = index.row();
+    const int col = index.column();
     const QString text = value.toString();
-    if (index.column() == Japanese && text != s.ja)
-        s.ja = text;
-    else if (index.column() == Chinese && text != s.zh)
-        s.zh = text;
-    else
+    const QString oldText = col == Japanese ? m_segments[row].ja : (col == Chinese ? m_segments[row].zh : QString());
+    if ((col != Japanese && col != Chinese) || text == oldText)
         return false;
-    applyEdit(after, index.column() == Japanese ? tr("修改日文") : tr("修改中文"));
+
+    class CellEditCommand : public QUndoCommand {
+    public:
+        CellEditCommand(SubtitleModel* model, int r, int c, QString before, QString after, const QString& desc)
+            : QUndoCommand(desc)
+            , m_model(model)
+            , m_row(r)
+            , m_col(c)
+            , m_before(std::move(before))
+            , m_after(std::move(after))
+        {
+        }
+        void undo() override { apply(m_before); }
+        void redo() override { apply(m_after); }
+
+    private:
+        void apply(const QString& val)
+        {
+            if (m_row < 0 || m_row >= m_model->m_segments.size())
+                return;
+            if (m_col == Japanese)
+                m_model->m_segments[m_row].ja = val;
+            else
+                m_model->m_segments[m_row].zh = val;
+            const QModelIndex idx = m_model->index(m_row, m_col);
+            emit m_model->dataChanged(idx, idx);
+        }
+        SubtitleModel* m_model;
+        int m_row;
+        int m_col;
+        QString m_before;
+        QString m_after;
+    };
+
+    if (m_undo) {
+        m_undo->push(new CellEditCommand(this, row, col, oldText, text, col == Japanese ? tr("修改日文") : tr("修改中文")));
+    } else {
+        if (col == Japanese)
+            m_segments[row].ja = text;
+        else
+            m_segments[row].zh = text;
+        emit dataChanged(index, index);
+    }
     return true;
 }
 

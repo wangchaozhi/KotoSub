@@ -12,6 +12,9 @@
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QDirIterator>
+#include <QMetaObject>
+#include <QPointer>
+#include <QThread>
 #include <QFileDialog>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -88,11 +91,8 @@ ApiKeyDialog::ApiKeyDialog(const QString& providerId, QWidget* parent)
     setWindowTitle(tr("配置 %1").arg(p.label));
     setMinimumWidth(460);
 
-    const QString saved = Settings::providerId();
-    Settings::setProviderId(providerId);
-    const QString curUrl = Settings::baseUrl();
-    const QString curModel = Settings::modelName();
-    Settings::setProviderId(saved);
+    const QString curUrl = Settings::baseUrl(providerId);
+    const QString curModel = Settings::modelName(providerId);
 
     m_baseUrl = new QLineEdit(curUrl, this);
     m_baseUrl->setPlaceholderText(p.baseUrl.isEmpty() ? QStringLiteral("https://…/v1") : p.baseUrl);
@@ -149,11 +149,8 @@ void ApiKeyDialog::verifyAndSave()
             m_status->setText(tr("验证失败：%1").arg(err));
             return;
         }
-        const QString saved = Settings::providerId();
-        Settings::setProviderId(m_providerId);
-        Settings::setBaseUrl(m_baseUrl->text());
-        Settings::setModelName(m_model->text());
-        Settings::setProviderId(saved);
+        Settings::setBaseUrl(m_providerId, m_baseUrl->text());
+        Settings::setModelName(m_providerId, m_model->text());
         QString saveErr;
         if (!Settings::setApiKey(m_providerId, key, &saveErr)) {
             m_status->setStyleSheet(QStringLiteral("color: #dc2626;"));
@@ -407,24 +404,21 @@ SettingsDialog::SettingsDialog(QWidget* parent)
 
 void SettingsDialog::loadProvider(const QString& id)
 {
-    // 地址和模型按服务分别保存：先临时切换当前服务再读取
-    const QString saved = Settings::providerId();
-    Settings::setProviderId(id);
     const TranslateProvider p = Settings::provider(id);
     const bool isLocal = (id == QLatin1String("local"));
     const bool isDict = (id == QLatin1String("dict"));
     const bool isRemote = !isLocal && !isDict;
 
-    m_baseUrl->setText(Settings::baseUrl());
+    m_baseUrl->setText(Settings::baseUrl(id));
     m_baseUrl->setPlaceholderText(p.baseUrl.isEmpty() ? QStringLiteral("https://…/v1") : p.baseUrl);
-    m_model->setText(Settings::modelName());
+    const QString curModel = Settings::modelName(id);
+    m_model->setText(curModel);
     if (isLocal) {
-        const int idx = m_localLlmModel->findData(Settings::modelName());
+        const int idx = m_localLlmModel->findData(curModel);
         m_localLlmModel->setCurrentIndex(idx >= 0 ? idx : 0);
     }
-    m_parallel->setValue(Settings::parallel());
-    m_reasoning->setCurrentIndex(qMax(0, m_reasoning->findData(Settings::reasoningEffort())));
-    Settings::setProviderId(saved);
+    m_parallel->setValue(Settings::parallel(id));
+    m_reasoning->setCurrentIndex(qMax(0, m_reasoning->findData(Settings::reasoningEffort(id))));
 
     m_translateForm->setRowVisible(m_baseUrl, isRemote);
     m_translateForm->setRowVisible(m_model, isRemote);
@@ -458,20 +452,34 @@ void SettingsDialog::loadProvider(const QString& id)
 
 void SettingsDialog::refreshCache()
 {
-    auto sizeOf = [](const QString& dir) {
-        qint64 total = 0;
-        QDirIterator it(dir, QDir::Files, QDirIterator::Subdirectories);
-        while (it.hasNext()) {
-            it.next();
-            total += it.fileInfo().size();
-        }
-        return total;
-    };
+    m_cacheLabel->setText(tr("正在计算缓存大小…"));
     const QString root = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
-    const QLocale loc;
-    m_cacheLabel->setText(tr("预览副本 %1 · 翻译 %2")
-                              .arg(loc.formattedDataSize(sizeOf(root + QStringLiteral("/preview"))),
-                                   loc.formattedDataSize(sizeOf(root + QStringLiteral("/translate")))));
+    QPointer<SettingsDialog> guard(this);
+    auto* worker = QThread::create([guard, root] {
+        auto sizeOf = [](const QString& dir) {
+            qint64 total = 0;
+            QDirIterator it(dir, QDir::Files, QDirIterator::Subdirectories);
+            while (it.hasNext()) {
+                it.next();
+                total += it.fileInfo().size();
+            }
+            return total;
+        };
+        const qint64 previewBytes = sizeOf(root + QStringLiteral("/preview"));
+        const qint64 translateBytes = sizeOf(root + QStringLiteral("/translate"));
+        QMetaObject::invokeMethod(
+            guard,
+            [guard, previewBytes, translateBytes] {
+                if (!guard)
+                    return;
+                const QLocale loc;
+                guard->m_cacheLabel->setText(tr("预览副本 %1 · 翻译 %2")
+                                                 .arg(loc.formattedDataSize(previewBytes), loc.formattedDataSize(translateBytes)));
+            },
+            Qt::QueuedConnection);
+    });
+    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    worker->start();
 }
 
 void SettingsDialog::refreshLocalLlmStatus()

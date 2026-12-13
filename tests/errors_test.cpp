@@ -10,6 +10,10 @@ int main()
     expectEq("network", int(classifyError(QStringLiteral("Connection refused (http://127.0.0.1:11434/v1)")).kind), int(TaskError::Network));
     expectEq("tool", int(classifyError(QStringLiteral("找不到 ffmpeg")).kind), int(TaskError::Tool));
     expectEq("input", int(classifyError(QStringLiteral("文件不存在：/a.mp4")).kind), int(TaskError::Input));
+    expectEq("input filename with 401", int(classifyError(QStringLiteral("文件不存在：/tmp/clip_401.mp4")).kind), int(TaskError::Input));
+    expectEq("input filename with model", int(classifyError(QStringLiteral("文件不存在：/tmp/model_video.mp4")).kind), int(TaskError::Input));
+    expectEq("ffmpeg no such file is input", int(classifyError(QStringLiteral("ffmpeg 解码失败：No such file or directory")).kind),
+             int(TaskError::Input));
     check("hint present", !classifyError(QStringLiteral("HTTP 401")).hint.isEmpty());
     check("version older", compareVersions(QStringLiteral("0.1.0"), QStringLiteral("v0.2.0")) < 0);
     check("version newer patch", compareVersions(QStringLiteral("1.2.10"), QStringLiteral("1.2.9")) > 0);

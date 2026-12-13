@@ -72,6 +72,7 @@ Project Project::load(const QString& video, const QString& model)
     p.video = o.value(QStringLiteral("video")).toString();
     p.size = o.value(QStringLiteral("size")).toInteger();
     p.modified = QDateTime::fromString(o.value(QStringLiteral("modified")).toString(), Qt::ISODateWithMs);
+    p.createdAt = QDateTime::fromString(o.value(QStringLiteral("createdAt")).toString(), Qt::ISODate);
     p.model = o.value(QStringLiteral("model")).toString();
     // 视频文件变了、或者换了识别模型：之前的结果不再适用
     if (p.size != fi.size() || p.modified != fi.lastModified() || p.model != model)
@@ -121,16 +122,21 @@ bool Project::save(QString* error) const
     for (const Segment& s : segments)
         segs.append(toJson(s));
     const QFileInfo fi(video);
-    // 保留首次创建时间（已存在项目文件时沿用里面的 createdAt，否则用当前时间）
-    QDateTime createdAt = QDateTime::currentDateTime();
-    if (QFile existing(path); existing.open(QIODevice::ReadOnly)) {
-        const QDateTime old = QDateTime::fromString(
-            QJsonDocument::fromJson(existing.readAll()).object().value(QStringLiteral("createdAt")).toString(), Qt::ISODate);
-        if (old.isValid())
-            createdAt = old;
-        else if (const QDateTime birth = QFileInfo(path).birthTime(); birth.isValid())
-            createdAt = birth;
+    // 优先使用内存缓存的 createdAt，避免每次保存都完整重读并解析旧 JSON
+    QDateTime createdAt = this->createdAt;
+    if (!createdAt.isValid()) {
+        const QFileInfo existingInfo(path);
+        if (existingInfo.exists()) {
+            if (QFile existing(path); existing.open(QIODevice::ReadOnly)) {
+                createdAt = QDateTime::fromString(
+                    QJsonDocument::fromJson(existing.readAll()).object().value(QStringLiteral("createdAt")).toString(), Qt::ISODate);
+            }
+            if (!createdAt.isValid() && existingInfo.birthTime().isValid())
+                createdAt = existingInfo.birthTime();
+        }
     }
+    if (!createdAt.isValid())
+        createdAt = QDateTime::currentDateTime();
     const QJsonObject o{{QStringLiteral("video"), fi.absoluteFilePath()},
                         {QStringLiteral("size"), fi.size()},
                         {QStringLiteral("modified"), fi.lastModified().toString(Qt::ISODateWithMs)},

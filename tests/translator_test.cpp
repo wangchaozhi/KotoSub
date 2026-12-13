@@ -95,14 +95,18 @@ int main(int argc, char** argv)
     TranslatorConfig cfg;
     cfg.glossary = {{QStringLiteral("XG"), QStringLiteral("XG")}, {QStringLiteral("ジュリン"), QStringLiteral("JURIN")}};
     Translator tr(cfg);
-    const QJsonArray msgs = tr.buildMessages({QStringLiteral("こんにちは")}, {QStringLiteral("前")}, {});
+    const QJsonArray msgs = tr.buildMessages({QStringLiteral("こんにちは ジュリン")}, {QStringLiteral("前")}, {});
     const QString system = msgs.at(0).toObject().value(QStringLiteral("content")).toString();
     check("prompt asks for simplified chinese", system.contains(QStringLiteral("简体中文")));
-    check("prompt includes glossary", system.contains(QStringLiteral("ジュリン → JURIN")));
+    check("system prompt stays static without glossary", !system.contains(QStringLiteral("JURIN")));
     const QJsonObject user = QJsonDocument::fromJson(msgs.at(1).toObject().value(QStringLiteral("content")).toString().toUtf8()).object();
-    expectEq("user payload lines", user.value(QStringLiteral("lines")).toArray().at(0).toObject().value(QStringLiteral("ja")).toString(),
-             QStringLiteral("こんにちは"));
+    expectEq("user payload lines", user.value(QStringLiteral("lines")).toArray().at(0).toArray().at(1).toString(),
+             QStringLiteral("こんにちは ジュリン"));
     expectEq("user payload context", user.value(QStringLiteral("before")).toArray().at(0).toString(), QStringLiteral("前"));
+    check("empty after omitted", !user.contains(QStringLiteral("after")));
+    expectEq("matched glossary only", int(user.value(QStringLiteral("glossary")).toArray().size()), 1);
+    expectEq("matched glossary value", user.value(QStringLiteral("glossary")).toArray().at(0).toArray().at(1).toString(),
+             QStringLiteral("JURIN"));
 
     // 同一句话的几行编同一个句号
     const QList<int> groups = Translator::sentenceGroups({QStringLiteral("なぜ世界から"), QStringLiteral("注目を"), QStringLiteral("浴びているのか?"),
@@ -112,7 +116,7 @@ int main(int argc, char** argv)
     const QJsonObject grouped = QJsonDocument::fromJson(
         tr.buildMessages({QStringLiteral("なぜ"), QStringLiteral("世界から?"), QStringLiteral("XG")}, {}, {}).at(1).toObject()
             .value(QStringLiteral("content")).toString().toUtf8()).object();
-    expectEq("payload sentence id", grouped.value(QStringLiteral("lines")).toArray().at(2).toObject().value(QStringLiteral("s")).toInt(), 1);
+    expectEq("payload sentence id", grouped.value(QStringLiteral("lines")).toArray().at(2).toArray().at(0).toInt(), 1);
 
     // 字幕风格
     expectEq("style trailing period", Translator::applySubtitleStyle(QStringLiteral("全体成员都是日本人。")), QStringLiteral("全体成员都是日本人"));
@@ -254,6 +258,24 @@ int main(int argc, char** argv)
         check("gemini invalid key fatal", out.fatal);
         expectEq("gemini invalid key no retry", srv.count, 1);
         check("gemini array error message parsed", out.error.contains(QStringLiteral("Please pass a valid API key")));
+    }
+
+    // 5. 5xx 服务端错误重试后停止，不拆批制造请求放大
+    {
+        MockServer srv;
+        srv.handler = [](const QJsonObject&) -> MockReply {
+            return {502, R"({"error":{"message":"bad gateway"}})", {}};
+        };
+        TranslatorConfig c;
+        c.baseUrl = srv.baseUrl();
+        c.model = QStringLiteral("test");
+        c.maxRetries = 1;
+        c.baseRetryWaitMs = 5;
+        Translator t(c);
+        const auto out = t.translateLines({QStringLiteral("一。"), QStringLiteral("二。"), QStringLiteral("三。"), QStringLiteral("四。")},
+                                          {}, {}, nullptr);
+        expectEq("5xx no split requests", srv.count, 2); // 首次 + 1 次重试，不拆批
+        check("5xx not fatal", !out.fatal);
     }
 
     std::printf("%d failure(s)\n", g_failures);

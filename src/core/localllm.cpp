@@ -1,9 +1,12 @@
 #include "localllm.h"
 
+#include "mediadecoder.h"
+
 #include <QCoreApplication>
 #include <QDir>
 #include <QEventLoop>
 #include <QFileInfo>
+#include <QMetaObject>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QProcess>
@@ -60,28 +63,7 @@ bool isDownloaded(const QString& id)
 
 QString findServerExecutable()
 {
-#ifdef Q_OS_WIN
-    const QString exeName = QStringLiteral("llama-server.exe");
-#else
-    const QString exeName = QStringLiteral("llama-server");
-#endif
-    // 1. 程序同目录（打包发布时优先用自带的）
-    if (QCoreApplication::instance()) {
-        const QString bundled = QCoreApplication::applicationDirPath() + QLatin1Char('/') + exeName;
-        if (QFileInfo(bundled).isExecutable())
-            return bundled;
-    }
-    // 2. 系统 PATH
-    if (const QString found = QStandardPaths::findExecutable(QStringLiteral("llama-server")); !found.isEmpty())
-        return found;
-#ifdef Q_OS_MACOS
-    // 3. macOS .app 进程默认 PATH 不一定包含 Homebrew
-    for (const char* p : {"/opt/homebrew/bin/llama-server", "/usr/local/bin/llama-server"}) {
-        if (QFileInfo(QString::fromLatin1(p)).isExecutable())
-            return QString::fromLatin1(p);
-    }
-#endif
-    return {};
+    return MediaDecoder::findTool(QStringLiteral("llama-server"));
 }
 
 } // namespace LocalLlm
@@ -112,11 +94,14 @@ void LocalLlmDownloader::download(const QString& id)
 
     QNetworkRequest req{QUrl(m.url)};
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    req.setTransferTimeout(60000);
     if (m_resumeOffset > 0)
         req.setRawHeader("Range", "bytes=" + QByteArray::number(m_resumeOffset) + "-");
     m_reply = m_nam->get(req);
 
-    auto ensureOpened = [this]() -> bool {
+    auto writeFailed = std::make_shared<bool>(false);
+    auto writeErr = std::make_shared<QString>();
+    auto ensureOpened = [this, writeFailed, writeErr]() -> bool {
         if (m_opened)
             return true;
         const int status = m_reply ? m_reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() : 0;
@@ -126,15 +111,27 @@ void LocalLlmDownloader::download(const QString& id)
             m_resumeOffset = 0;
             m_opened = m_file.open(QIODevice::WriteOnly | QIODevice::Truncate);
         }
+        if (!m_opened) {
+            *writeFailed = true;
+            *writeErr = m_file.errorString();
+        }
         return m_opened;
     };
 
-    connect(m_reply, &QNetworkReply::readyRead, this, [this, ensureOpened] {
+    connect(m_reply, &QNetworkReply::readyRead, this, [this, ensureOpened, writeFailed, writeErr] {
         const int status = m_reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         if (status >= 400)
             return;
-        if (ensureOpened())
-            m_file.write(m_reply->readAll());
+        if (!ensureOpened()) {
+            m_reply->abort();
+            return;
+        }
+        const QByteArray chunk = m_reply->readAll();
+        if (!chunk.isEmpty() && m_file.write(chunk) != chunk.size()) {
+            *writeFailed = true;
+            *writeErr = m_file.errorString();
+            m_reply->abort();
+        }
     });
     connect(m_reply, &QNetworkReply::downloadProgress, this, [this](qint64 received, qint64 total) {
         const int status = m_reply ? m_reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() : 0;
@@ -142,15 +139,21 @@ void LocalLlmDownloader::download(const QString& id)
         const double secs = m_timer.elapsed() / 1000.0;
         emit progress(base + received, total > 0 ? base + total : 0, secs > 0 ? received / secs : 0);
     });
-    connect(m_reply, &QNetworkReply::finished, this, [this, target, partPath, ensureOpened] {
+    connect(m_reply, &QNetworkReply::finished, this, [this, target, partPath, ensureOpened, writeFailed, writeErr] {
         QNetworkReply* reply = m_reply;
         m_reply = nullptr;
         reply->deleteLater();
         const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        if (!m_canceled && reply->error() == QNetworkReply::NoError && status < 400) {
-            if (ensureOpened())
-                m_file.write(reply->readAll());
+        if (!m_canceled && !*writeFailed && reply->error() == QNetworkReply::NoError && status < 400) {
+            const QByteArray tail = reply->readAll();
+            if (!ensureOpened() || (!tail.isEmpty() && m_file.write(tail) != tail.size())) {
+                *writeFailed = true;
+                *writeErr = m_file.errorString();
+            }
+        }
+        if (m_file.isOpen())
             m_file.close();
+        if (!m_canceled && !*writeFailed && reply->error() == QNetworkReply::NoError && status < 400) {
             QFile::remove(target);
             if (!m_file.rename(target)) {
                 emit finished(false, tr("无法保存模型文件：%1").arg(target));
@@ -159,11 +162,12 @@ void LocalLlmDownloader::download(const QString& id)
             emit finished(true, QString());
             return;
         }
-        if (m_file.isOpen())
-            m_file.close();
         if (status == 416)
             QFile::remove(partPath);
-        emit finished(false, m_canceled ? QString() : tr("本地翻译模型下载失败：%1").arg(reply->errorString()));
+        const QString err = m_canceled ? QString()
+                                       : (*writeFailed ? tr("写入磁盘失败：%1").arg(*writeErr)
+                                                       : tr("本地翻译模型下载失败：%1").arg(reply->errorString()));
+        emit finished(false, err);
     });
 }
 
@@ -184,37 +188,61 @@ LocalLlmServer& LocalLlmServer::instance()
 LocalLlmServer::~LocalLlmServer()
 {
     stop();
+    if (m_procThread) {
+        m_procThread->quit();
+        m_procThread->wait(3000);
+        m_procThread.reset();
+    }
+}
+
+void LocalLlmServer::ensureThreadLocked()
+{
+    if (!m_procThread) {
+        m_procThread = std::make_unique<QThread>();
+        m_procThread->setObjectName(QStringLiteral("LocalLlmServerProc"));
+        m_procThread->start();
+    }
+}
+
+void LocalLlmServer::stopProcessLocked()
+{
+    if (!m_proc)
+        return;
+    QProcess* raw = m_proc.release();
+    auto doStop = [raw] {
+        if (raw->state() != QProcess::NotRunning) {
+            raw->terminate();
+            if (!raw->waitForFinished(3000)) {
+                raw->kill();
+                raw->waitForFinished(2000);
+            }
+        }
+        delete raw;
+    };
+    if (m_procThread && m_procThread->isRunning() && QThread::currentThread() != m_procThread.get())
+        QMetaObject::invokeMethod(raw, doStop, Qt::BlockingQueuedConnection);
+    else
+        doStop();
 }
 
 void LocalLlmServer::stop()
 {
     QMutexLocker lock(&m_mutex);
-    if (m_proc) {
-        if (m_proc->state() != QProcess::NotRunning) {
-            m_proc->terminate();
-            if (!m_proc->waitForFinished(3000)) {
-                m_proc->kill();
-                m_proc->waitForFinished(2000);
-            }
-        }
-        m_proc.reset();
-    }
+    stopProcessLocked();
     m_loadedModel.clear();
     m_port = 0;
 }
 
-bool LocalLlmServer::checkHealth(int port) const
+bool LocalLlmServer::checkHealth(QNetworkAccessManager* nam, int port)
 {
-    QNetworkAccessManager nam;
     QNetworkRequest req(QUrl(QStringLiteral("http://127.0.0.1:%1/health").arg(port)));
     req.setTransferTimeout(1500);
-    QNetworkReply* reply = nam.get(req);
+    std::unique_ptr<QNetworkReply> reply(nam->get(req));
     QEventLoop loop;
-    QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+    QObject::connect(reply.get(), &QNetworkReply::finished, &loop, &QEventLoop::quit);
     if (!reply->isFinished())
         loop.exec();
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    reply->deleteLater();
     return status == 200;
 }
 
@@ -222,19 +250,25 @@ bool LocalLlmServer::ensureRunning(const QString& modelPath, int parallel, QStri
                                    const std::atomic_bool* cancel)
 {
     QMutexLocker lock(&m_mutex);
-    if (m_proc && m_proc->state() == QProcess::Running && m_loadedModel == modelPath && m_port > 0 && checkHealth(m_port)) {
+    QNetworkAccessManager nam;
+    auto isProcRunning = [&] {
+        if (!m_proc)
+            return false;
+        bool running = false;
+        if (m_procThread && m_procThread->isRunning() && QThread::currentThread() != m_procThread.get()) {
+            QMetaObject::invokeMethod(
+                m_proc.get(), [&] { running = m_proc->state() == QProcess::Running; }, Qt::BlockingQueuedConnection);
+        } else {
+            running = m_proc->state() == QProcess::Running;
+        }
+        return running;
+    };
+    if (isProcRunning() && m_loadedModel == modelPath && m_port > 0 && checkHealth(&nam, m_port)) {
         *baseUrl = QStringLiteral("http://127.0.0.1:%1/v1").arg(m_port);
         return true;
     }
 
-    if (m_proc) {
-        if (m_proc->state() != QProcess::NotRunning) {
-            m_proc->terminate();
-            if (!m_proc->waitForFinished(3000))
-                m_proc->kill();
-        }
-        m_proc.reset();
-    }
+    stopProcessLocked();
     m_loadedModel.clear();
     m_port = 0;
 
@@ -257,8 +291,12 @@ bool LocalLlmServer::ensureRunning(const QString& modelPath, int parallel, QStri
     const int port = probe.serverPort();
     probe.close();
 
-    auto proc = std::make_unique<QProcess>();
-    proc->setProcessChannelMode(QProcess::MergedChannels);
+    // 将 llama-server 日志重定向到文件，避免 stdout/stderr 管道写满导致推理死锁
+    const QString logDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+    QDir().mkpath(logDir);
+    const QString logPath = logDir + QStringLiteral("/llama-server.log");
+    QFile::remove(logPath);
+
     const int slotsCount = qBound(1, parallel, 4);
     const QStringList args{
         QStringLiteral("-m"), modelPath,
@@ -268,31 +306,58 @@ bool LocalLlmServer::ensureRunning(const QString& modelPath, int parallel, QStri
         QStringLiteral("-c"), QString::number(4096 * slotsCount),
         QStringLiteral("-np"), QString::number(slotsCount),
     };
-    proc->start(exe, args);
-    if (!proc->waitForStarted(5000)) {
-        *error = QObject::tr("启动 llama-server 失败：%1").arg(proc->errorString());
+
+    ensureThreadLocked();
+    QProcess* rawProc = nullptr;
+    QString startErr;
+    bool started = false;
+    // 在专用常驻线程里创建并启动 QProcess，避免临时工作线程销毁后跨线程操作 QProcess
+    QObject anchor;
+    anchor.moveToThread(m_procThread.get());
+    QMetaObject::invokeMethod(
+        &anchor,
+        [&] {
+            rawProc = new QProcess;
+            rawProc->setProcessChannelMode(QProcess::MergedChannels);
+            rawProc->setStandardOutputFile(logPath);
+            rawProc->start(exe, args);
+            started = rawProc->waitForStarted(5000);
+            if (!started) {
+                startErr = rawProc->errorString();
+                delete rawProc;
+                rawProc = nullptr;
+            }
+        },
+        Qt::BlockingQueuedConnection);
+    if (!started) {
+        *error = QObject::tr("启动 llama-server 失败：%1").arg(startErr);
         return false;
     }
+    m_proc.reset(rawProc);
 
-    QByteArray logBuf;
+    auto readLogTail = [&] {
+        QFile f(logPath);
+        if (!f.open(QIODevice::ReadOnly))
+            return QString();
+        if (f.size() > 1024)
+            f.seek(f.size() - 1024);
+        return QString::fromUtf8(f.readAll().right(300)).trimmed();
+    };
+
     QElapsedTimer clock;
     clock.start();
     while (clock.elapsed() < 120000) {
         if (cancel && cancel->load()) {
-            proc->terminate();
-            proc->waitForFinished(2000);
+            stopProcessLocked();
             *error = QObject::tr("已取消启动本地翻译服务");
             return false;
         }
-        if (proc->waitForReadyRead(100))
-            logBuf += proc->readAll();
-        if (proc->state() == QProcess::NotRunning) {
-            logBuf += proc->readAll();
-            *error = QObject::tr("llama-server 启动后退出：%1").arg(QString::fromUtf8(logBuf.right(300)).trimmed());
+        if (!isProcRunning()) {
+            stopProcessLocked();
+            *error = QObject::tr("llama-server 启动后退出：%1").arg(readLogTail());
             return false;
         }
-        if (checkHealth(port)) {
-            m_proc = std::move(proc);
+        if (checkHealth(&nam, port)) {
             m_loadedModel = modelPath;
             m_port = port;
             *baseUrl = QStringLiteral("http://127.0.0.1:%1/v1").arg(port);
@@ -301,8 +366,7 @@ bool LocalLlmServer::ensureRunning(const QString& modelPath, int parallel, QStri
         QThread::msleep(200);
     }
 
-    proc->terminate();
-    proc->waitForFinished(2000);
+    stopProcessLocked();
     *error = QObject::tr("等待本地翻译模型加载超时");
     return false;
 }

@@ -239,6 +239,7 @@ WorkspacePage::WorkspacePage(QWidget* parent)
 
     m_dictBar = new DictLookupBar(this);
     m_dictBar->hide();
+    connect(m_dictBar, &DictLookupBar::closed, this, [this] { m_dictToggle->setChecked(false); });
     connect(m_dictToggle, &QPushButton::toggled, this, [this](bool on) {
         m_dictBar->setVisible(on);
         if (on) {
@@ -254,13 +255,14 @@ WorkspacePage::WorkspacePage(QWidget* parent)
     m_table->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(m_table, &QTableView::customContextMenuRequested, this, [this](const QPoint& pos) {
         const QModelIndex idx = m_table->indexAt(pos);
-        if (!idx.isValid())
+        if (!idx.isValid() || idx.row() >= m_model->segments().size())
             return;
         m_table->selectRow(idx.row());
+        const QString ja = m_model->segments().at(idx.row()).ja;
         QMenu menu(this);
-        menu.addAction(tr("在本地词典中查词"), this, [this, idx] {
+        menu.addAction(tr("在本地词典中查词"), this, [this, ja] {
             m_dictToggle->setChecked(true);
-            m_dictBar->setSentence(m_model->segments().at(idx.row()).ja);
+            m_dictBar->setSentence(ja);
         });
         menu.exec(m_table->viewport()->mapToGlobal(pos));
     });
@@ -315,7 +317,11 @@ void WorkspacePage::begin(const QString& videoPath, const QString& model, const 
 {
     m_video = videoPath;
     m_modelId = model;
+    m_createdAt = resume.createdAt.isValid() ? resume.createdAt : QDateTime::currentDateTime();
     m_complete = false;
+    m_retranslating = false;
+    m_lastOverlayRow = -2;
+    m_lastOverlayJa.clear();
     m_duration = resume.duration;
     m_translated = 0;
     m_stage.clear();
@@ -365,6 +371,7 @@ void WorkspacePage::setDuration(double seconds)
 void WorkspacePage::loadPreview(const QString& video)
 {
     if (m_remuxer) {
+        m_remuxer->disconnect(this);
         m_remuxer->cancel();
         m_remuxer->deleteLater();
         m_remuxer = nullptr;
@@ -406,13 +413,17 @@ void WorkspacePage::loadPreview(const QString& video)
     m_previewHint = tr("正在准备预览（%1 转为 MP4，不重新编码）…").arg(ext.toUpper());
     refreshOverlay();
     m_remuxer = new Burner(this);
-    connect(m_remuxer, &Burner::progress, this, [this, ext](double f) {
+    Burner* remuxer = m_remuxer;
+    connect(remuxer, &Burner::progress, this, [this, remuxer, ext](double f) {
+        if (m_remuxer != remuxer)
+            return;
         m_previewHint = tr("正在准备预览（%1 转为 MP4，不重新编码）… %2%").arg(ext.toUpper()).arg(int(f * 100));
         refreshOverlay();
     });
-    connect(m_remuxer, &Burner::finished, this, [this, out](bool ok, const QString&) {
-        m_remuxer->deleteLater();
-        m_remuxer = nullptr;
+    connect(remuxer, &Burner::finished, this, [this, remuxer, out](bool ok, const QString&) {
+        if (m_remuxer == remuxer)
+            m_remuxer = nullptr;
+        remuxer->deleteLater();
         if (!ok) {
             QFile::remove(out);
             m_previewHint = tr("这个视频无法预览，字幕仍会照常生成");
@@ -494,6 +505,7 @@ void WorkspacePage::saveProject()
     Project p;
     p.video = m_video;
     p.model = m_modelId;
+    p.createdAt = m_createdAt;
     p.duration = m_duration;
     p.covered = m_coverage;
     p.segments = m_model->segments();
@@ -579,8 +591,12 @@ void WorkspacePage::finish(const PipelineResult& r)
     if (r.review.jaFixed > 0)
         parts << tr("纠正 %1 处识别错误").arg(r.review.jaFixed);
     const qint64 tokens = r.usage.promptTokens + r.usage.completionTokens;
-    if (tokens > 0)
-        parts << tr("用量 %1k token").arg(tokens / 1000.0, 0, 'f', 1);
+    if (tokens > 0) {
+        QString tokenText = tr("用量 %1k token").arg(tokens / 1000.0, 0, 'f', 1);
+        if (r.usage.cachedTokens > 0)
+            tokenText += tr("（缓存命中 %1k）").arg(r.usage.cachedTokens / 1000.0, 0, 'f', 1);
+        parts << tokenText;
+    }
     if (r.usage.cacheHits > 0 && r.usage.requests == 0)
         parts << tr("全部来自缓存");
     m_summary = parts.join(QStringLiteral(" · "));
@@ -611,17 +627,21 @@ void WorkspacePage::setRetranslated(const PipelineResult& r)
     m_lastTranslateError = r.lastTranslateError;
     m_model->setSegments(r.segments);
     m_undo->clear();
+    m_complete = r.untranslated == 0;
     setRetranslating(false);
+    saveProject();
 }
 
 void WorkspacePage::setRetranslating(bool on)
 {
+    m_retranslating = on;
     m_retry->setEnabled(!on);
     m_retry->setText(on ? tr("翻译中…") : tr("重试翻译"));
     // 补译结果会整体替换表格内容，期间不允许编辑，免得改动被覆盖
     m_model->setEditable(!on);
     m_table->setEditTriggers(on ? QAbstractItemView::NoEditTriggers
                                 : QAbstractItemView::DoubleClicked | QAbstractItemView::EditKeyPressed);
+    updateEditButtons();
     updateBanner();
 }
 
@@ -636,7 +656,7 @@ int WorkspacePage::selectedRow() const
 
 void WorkspacePage::updateEditButtons()
 {
-    const bool editable = !m_processing && m_model->rowCount() > 0;
+    const bool editable = !m_processing && !m_retranslating && m_model->rowCount() > 0;
     const int row = selectedRow();
     const int count = m_table->selectionModel() ? int(m_table->selectionModel()->selectedRows().size()) : 0;
     m_setStart->setEnabled(editable && row >= 0 && count <= 1);
@@ -726,13 +746,16 @@ void WorkspacePage::setQueueCount(int remaining)
 void WorkspacePage::applySettings()
 {
     m_view->setAppearance(Settings::appearance());
-    m_model->setFurigana(Settings::furigana() && FuriganaTagger::instance().isLoaded());
+    m_furigana = Settings::furigana() && FuriganaTagger::instance().isLoaded();
+    m_model->setFurigana(m_furigana);
+    m_lastOverlayRow = -2;
     refreshOverlay();
 }
 
 void WorkspacePage::stopPlayback()
 {
     if (m_remuxer) {
+        m_remuxer->disconnect(this);
         m_remuxer->cancel();
         m_remuxer->deleteLater();
         m_remuxer = nullptr;
@@ -784,23 +807,44 @@ void WorkspacePage::refreshOverlay()
         if (row >= 0 && m_player->playbackState() == QMediaPlayer::PlayingState)
             m_table->scrollTo(m_model->index(row, 0), QAbstractItemView::EnsureVisible);
     }
-    const bool furigana = Settings::furigana() && FuriganaTagger::instance().isLoaded();
-    m_view->setRuby({}, false);
     if (!m_previewHint.isEmpty()) { // 还没有画面（正在转换或无法预览）：提示一直显示
+        m_lastOverlayRow = -2;
+        m_view->setRuby({}, false);
         m_view->setSubtitle(QString(), QString(), m_previewHint);
     } else if (row >= 0) {
         const Segment& s = m_model->segments().at(row);
         const bool hasZh = !s.zh.trimmed().isEmpty();
-        if (furigana)
-            m_view->setRuby(FuriganaTagger::instance().annotate(s.ja), !hasZh); // 日文是第二行；还没译文时是第一行
+        const bool onPrimary = !hasZh;
+        if (m_furigana) {
+            if (row != m_lastOverlayRow || s.ja != m_lastOverlayJa || !m_lastOverlayFurigana || onPrimary != m_lastOverlayOnPrimary) {
+                m_view->setRuby(FuriganaTagger::instance().annotate(s.ja), onPrimary);
+                m_lastOverlayRow = row;
+                m_lastOverlayJa = s.ja;
+                m_lastOverlayFurigana = true;
+                m_lastOverlayOnPrimary = onPrimary;
+            }
+        } else if (m_lastOverlayFurigana || m_lastOverlayRow != row) {
+            m_view->setRuby({}, false);
+            m_lastOverlayRow = row;
+            m_lastOverlayJa = s.ja;
+            m_lastOverlayFurigana = false;
+            m_lastOverlayOnPrimary = false;
+        }
         if (hasZh)
             m_view->setSubtitle(s.zh, s.ja);
         else
             m_view->setSubtitle(s.ja, QString(), m_processing ? tr("翻译中…") : QString());
-    } else if (m_processing && !covered(t)) {
-        m_view->setSubtitle(QString(), QString(), tr("识别中…"));
     } else {
-        m_view->setSubtitle(QString(), QString());
+        if (m_lastOverlayRow != -1 || m_lastOverlayFurigana) {
+            m_view->setRuby({}, false);
+            m_lastOverlayRow = -1;
+            m_lastOverlayJa.clear();
+            m_lastOverlayFurigana = false;
+        }
+        if (m_processing && !covered(t))
+            m_view->setSubtitle(QString(), QString(), tr("识别中…"));
+        else
+            m_view->setSubtitle(QString(), QString());
     }
 }
 
@@ -862,12 +906,11 @@ void WorkspacePage::burnIn()
         return;
 
     // 硬字幕用 ASS（样式可控），软字幕用 SRT（mov_text 不支持样式），都写到临时目录
-    auto* tmp = new QTemporaryDir;
+    auto tmp = std::make_shared<QTemporaryDir>();
     const QString subs = tmp->filePath(soft ? QStringLiteral("subs.srt") : QStringLiteral("subs.ass"));
     QString error;
     if (!SubtitleWriter::write(m_model->segments(), subs, soft ? SubtitleWriter::Format::Srt : SubtitleWriter::Format::Ass,
                                Settings::layout(), &error, Settings::appearance())) {
-        delete tmp;
         QMessageBox::warning(this, tr("导出失败"), error);
         return;
     }
@@ -883,7 +926,6 @@ void WorkspacePage::burnIn()
     connect(burner, &Burner::finished, this, [this, dialog, tmp, out](bool ok, const QString& err) {
         dialog->hide(); // 先关掉进度框，再弹结果
         dialog->deleteLater();
-        delete tmp;
         if (ok)
             QMessageBox::information(this, tr("完成"), tr("已保存到：\n%1").arg(out));
         else if (!err.isEmpty())

@@ -73,6 +73,12 @@ void DictInstallDialog::startImport(const QString& zipPath)
     m_installer->startImport(zipPath);
 }
 
+void DictInstallDialog::reject()
+{
+    m_installer->cancel();
+    QDialog::reject();
+}
+
 bool DictInstallDialog::ensureInstalled(QWidget* parent)
 {
     if (Dictionary::instance().isOpen())
@@ -98,7 +104,7 @@ DictPopup::DictPopup(QWidget* parent)
     connect(m_search, &QLineEdit::returnPressed, this, [this] {
         const QString q = m_search->text().trimmed();
         if (!q.isEmpty())
-            lookup(q, QString(), QString(), pos());
+            lookup(q, QString(), QString(), QPoint()); // 原地刷新，不重复上移弹窗
     });
 
     m_view = new QTextBrowser(this);
@@ -231,7 +237,7 @@ void DictPopup::installOnline()
     dlg.startDownload();
     if (dlg.exec() == QDialog::Accepted) {
         emit dictionaryInstalled();
-        lookup(m_lastQuery, m_lastBase, m_lastReading, pos());
+        lookup(m_lastQuery, m_lastBase, m_lastReading, QPoint());
     }
 }
 
@@ -246,7 +252,7 @@ void DictPopup::importLocal()
     dlg.startImport(zip);
     if (dlg.exec() == QDialog::Accepted) {
         emit dictionaryInstalled();
-        lookup(m_lastQuery, m_lastBase, m_lastReading, pos());
+        lookup(m_lastQuery, m_lastBase, m_lastReading, QPoint());
     }
 }
 
@@ -258,8 +264,10 @@ void DictPopup::addToGlossary()
     // 取第一个分号/括号前的简短译法
     QString zh = m_firstGloss.section(QChar(0xFF1B), 0, 0).section(QLatin1Char(';'), 0, 0).trimmed();
     QString existing = Settings::glossaryText();
+    const auto parsed = Settings::parseGlossary(existing);
+    const bool already = std::any_of(parsed.cbegin(), parsed.cend(), [&](const auto& kv) { return kv.first == term; });
     const QString line = term + QLatin1Char('=') + zh;
-    if (!existing.contains(term + QLatin1Char('='))) {
+    if (!already) {
         if (!existing.isEmpty() && !existing.endsWith(QLatin1Char('\n')))
             existing += QLatin1Char('\n');
         existing += line;
@@ -307,7 +315,10 @@ DictLookupBar::DictLookupBar(QWidget* parent)
     closeBtn->setFlat(true);
     closeBtn->setFixedSize(22, 22);
     closeBtn->setToolTip(tr("关闭查词栏"));
-    connect(closeBtn, &QPushButton::clicked, this, &QWidget::hide);
+    connect(closeBtn, &QPushButton::clicked, this, [this] {
+        hide();
+        emit closed();
+    });
 
     auto* lay = new QHBoxLayout(this);
     lay->setContentsMargins(8, 3, 6, 3);

@@ -38,7 +38,13 @@ double probeDuration(const QString& path, QString* error)
     QProcess p;
     p.start(ffprobe, {QStringLiteral("-v"), QStringLiteral("error"), QStringLiteral("-show_entries"),
                       QStringLiteral("format=duration"), QStringLiteral("-of"), QStringLiteral("csv=p=0"), path});
-    if (!p.waitForFinished(30000) || p.exitCode() != 0) {
+    if (!p.waitForFinished(30000)) {
+        p.kill();
+        p.waitForFinished(2000);
+        *error = QObject::tr("ffprobe 读取超时：%1").arg(path);
+        return -1;
+    }
+    if (p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) {
         *error = QObject::tr("ffprobe 读取失败：%1").arg(QString::fromUtf8(p.readAllStandardError()).trimmed());
         return -1;
     }
@@ -73,8 +79,15 @@ bool runDecoder(const QStringList& inputArgs, double duration, std::vector<float
     const double expectedSamples = duration * kSampleRate;
     pcm->clear();
     pcm->reserve(size_t(qMax(0.0, expectedSamples)) + kSampleRate);
-    QByteArray carry; // 读到的字节数不一定是 4 的倍数
+    QByteArray carry;   // 读到的字节数不一定是 4 的倍数
+    QByteArray errTail; // 同步排空 stderr，避免损坏文件写满 stderr 管道死锁
     auto drain = [&] {
+        const QByteArray errChunk = p.readAllStandardError();
+        if (!errChunk.isEmpty()) {
+            errTail += errChunk;
+            if (errTail.size() > 8192)
+                errTail = errTail.right(8192);
+        }
         carry += p.readAllStandardOutput();
         const qsizetype n = carry.size() / qsizetype(sizeof(float));
         if (n == 0)
@@ -97,7 +110,7 @@ bool runDecoder(const QStringList& inputArgs, double duration, std::vector<float
     }
     drain();
     if (p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) {
-        *error = QObject::tr("ffmpeg 解码失败：%1").arg(QString::fromUtf8(p.readAllStandardError()).trimmed());
+        *error = QObject::tr("ffmpeg 解码失败：%1").arg(QString::fromUtf8(errTail).trimmed());
         return false;
     }
     if (progress)

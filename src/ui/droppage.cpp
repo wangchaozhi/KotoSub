@@ -19,12 +19,16 @@
 #include <QListWidget>
 #include <QMenu>
 #include <QMessageBox>
+#include <QMetaObject>
 #include <QPainter>
 #include <QPalette>
+#include <QPointer>
 #include <QProcess>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QStyle>
+#include <QThread>
+#include <QTimer>
 #include <QToolButton>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -193,7 +197,11 @@ DropPage::DropPage(QWidget* parent)
     m_search = new QLineEdit(m_historyDialog);
     m_search->setPlaceholderText(tr("搜索历史视频文件名…"));
     m_search->setClearButtonEnabled(true);
-    connect(m_search, &QLineEdit::textChanged, this, &DropPage::rebuildHistoryList);
+    auto* searchDebounce = new QTimer(this);
+    searchDebounce->setSingleShot(true);
+    searchDebounce->setInterval(150);
+    connect(searchDebounce, &QTimer::timeout, this, &DropPage::rebuildHistoryList);
+    connect(m_search, &QLineEdit::textChanged, searchDebounce, qOverload<>(&QTimer::start));
 
     m_filterGroup = new QButtonGroup(this);
     auto makeFilter = [&](const QString& label, int id) {
@@ -554,8 +562,22 @@ void DropPage::refreshSummary()
 
 void DropPage::refreshHistory()
 {
-    m_history = Project::listAll();
-    rebuildHistoryList();
+    const int gen = ++m_historyGen;
+    QPointer<DropPage> guard(this);
+    auto* worker = QThread::create([guard, gen] {
+        const QList<ProjectSummary> items = Project::listAll();
+        QMetaObject::invokeMethod(
+            guard,
+            [guard, gen, items] {
+                if (!guard || guard->m_historyGen != gen)
+                    return;
+                guard->m_history = items;
+                guard->rebuildHistoryList();
+            },
+            Qt::QueuedConnection);
+    });
+    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    worker->start();
 }
 
 void DropPage::setTasks(const QList<TaskItem>& tasks)
@@ -900,9 +922,9 @@ void DropPage::rebuildTaskList()
             rl->addWidget(rmBtn);
         } else if (t.status == TaskItem::Done) {
             auto* openBtn = new QPushButton(tr("打开"), row);
-            connect(openBtn, &QPushButton::clicked, this, [this, path = t.path] {
+            connect(openBtn, &QPushButton::clicked, this, [this, path = t.path, modelId = t.modelId] {
                 m_queueDialog->hide();
-                emit openHistoryRequested(path, Settings::asrModel(), false);
+                emit openHistoryRequested(path, modelId.isEmpty() ? Settings::asrModel() : modelId, false);
             });
             rl->addWidget(openBtn);
         } else {

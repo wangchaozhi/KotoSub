@@ -22,6 +22,7 @@ public:
     explicit DictInstallDialog(QWidget* parent = nullptr);
     void startDownload();
     void startImport(const QString& zipPath);
+    void reject() override;
 
     static bool ensureInstalled(QWidget* parent);
 
@@ -69,6 +70,9 @@ public:
 
     void setSentence(const QString& ja);
     void focusSearch();
+
+signals:
+    void closed();
 
 private:
     void lookupWord(const QString& surface, const QString& base, const QString& reading, QWidget* anchor);

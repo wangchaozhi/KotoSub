@@ -8,10 +8,12 @@
 #include <QObject>
 #include <QPointer>
 #include <QString>
+#include <atomic>
 #include <memory>
 
 class QNetworkAccessManager;
 class QNetworkReply;
+class QThread;
 namespace MeCab {
 class Tagger;
 }
@@ -20,6 +22,8 @@ class Tagger;
 struct RubyPart {
     QString text;
     QString ruby; // 平假名读音，只标在汉字上
+    bool operator==(const RubyPart& o) const { return text == o.text && ruby == o.ruby; }
+    bool operator!=(const RubyPart& o) const { return !(*this == o); }
 };
 
 // MeCab 分词结果（用于点词查词典：含词典原型和词性）
@@ -74,6 +78,7 @@ class DictionaryDownloader : public QObject {
     Q_OBJECT
 public:
     explicit DictionaryDownloader(QObject* parent = nullptr);
+    ~DictionaryDownloader() override;
     void start();
     void cancel();
 
@@ -87,5 +92,6 @@ private:
     QNetworkAccessManager* m_nam;
     QPointer<QNetworkReply> m_reply;
     QFile m_file;
-    bool m_canceled = false;
+    QThread* m_worker = nullptr;
+    std::atomic_bool m_canceled{false};
 };

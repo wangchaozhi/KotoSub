@@ -124,7 +124,9 @@ QList<Segment> mergeRepeatedLines(const QList<Segment>& lines, double maxGap, do
             Segment& last = out.last();
             if (last.ja == s.ja && s.start - last.end <= maxGap && s.end - last.start <= maxDuration) {
                 last.end = qMax(last.end, s.end);
-                last.words += s.words;
+                // 不拼接重复词（否则 joinWords(words) != ja），只延伸末词结束时间
+                if (!last.words.isEmpty())
+                    last.words.last().end = qMax(last.words.last().end, s.end);
                 if (last.zh.isEmpty())
                     last.zh = s.zh;
                 continue;

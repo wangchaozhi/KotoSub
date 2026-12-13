@@ -9,12 +9,14 @@
 #include <QDir>
 #include <QEventLoop>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMutex>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QObject>
+#include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
@@ -22,41 +24,40 @@
 #include <QThreadPool>
 #include <QTimer>
 #include <algorithm>
+#include <memory>
 
 namespace {
 
 // 提示词改了就把版本号加一，旧缓存自然失效
-const char* kPromptVersion = "v2";
+const char* kPromptVersion = "v3";
 
 const char* kTranslatePrompt =
-    "你是专业的日译中字幕译者。用户发来一个 JSON：lines 是需要翻译的日文字幕（按播放顺序，每条有序号 i 和句号 s），"
-    "before / after 是前后文，只用来理解语境，不要翻译。\n"
+    "你是专业的日译中字幕译者。用户发来一个 JSON：lines 是需要翻译的日文字幕数组，每项为 [句号s, \"日文\"]；"
+    "可选字段 before / after 是前后文（只用来理解语境，不要翻译），glossary 是 [[\"日文\",\"中文\"],...] 术语表（必须使用）。\n"
     "要求：\n"
     "1. 译成自然、口语化的简体中文（不要用繁体字），符合字幕阅读习惯，不加任何解释或注释。\n"
-    "2. s 相同的连续几条是同一句话被切成了几段：先把整句理解并翻译成通顺的中文，"
+    "2. 句号 s 相同的连续几条是同一句话被切成了几段：先把整句理解并翻译成通顺的中文，"
     "再把译文按中文语序分成同样多段，依次对应这几条，每段尽量对应该条日文所说的内容；每段都不能为空。\n"
     "3. 输出条数和顺序必须与 lines 完全一致，不得合并或遗漏。\n"
     "4. 原文来自语音识别，可能有同音错字，请结合上下文按正确的意思翻译；人名、团体名前后保持一致，外来语用通行译名。"
     "听不清或不认识的人名照原文保留，不要编造名字。\n";
 
 const char* kReviewPrompt =
-    "你是日语视频字幕的校对。用户发来整段视频的字幕 JSON：lines 里每条有序号 i、语音识别得到的日文 ja、机器翻译的中文 zh；"
-    "glossary 是已经确定的译法。\n"
+    "你是日语视频字幕的校对。用户发来 JSON：lines 里每项是 \"序号\\t日文\\t中文\"；"
+    "可选字段 glossary 是 [[\"日文\",\"中文\"],...] 已确定译法。\n"
     "任务：\n"
-    "1. 找出人名、团体名、作品名、品牌等专有名词，确定统一的中文译法（已在 glossary 里的照用）。\n"
-    "2. 结合上下文找出明显的语音识别错误（同音错字、外来语听错），给出纠正后的日文。\n"
-    "3. 修正受上面两点影响、或者同一个名词前后译法不一致的中文译文。中文用简体。\n"
+    "1. 结合上下文找出明显的语音识别错误（同音错字、外来语听错），给出纠正后的日文。\n"
+    "2. 修正受识别错误影响、违反 glossary、或同一专有名词前后译法不一致的中文译文。中文用简体。\n"
     "严格限制：\n"
     "- 只改有把握的地方；拿不准就不改。宁可漏改，不要改错。\n"
     "- 绝不能把一个人的名字换成另一个人的名字；不认识的名字保留原样。\n"
     "- 每行只改这一行自己的内容，不要把相邻行的内容并进来，也不要删掉这一行原有的意思。\n"
     "- 不要为了润色而改写译文。\n"
     "只列出需要修改的行，不需要改的行不要输出。只输出 JSON：\n"
-    "{\"summary\": \"一句话概括视频内容\", \"terms\": [{\"ja\": \"日文\", \"zh\": \"中文\"}], "
-    "\"fixes\": [{\"i\": 序号, \"ja\": \"纠正后的日文（不改则省略）\", \"zh\": \"修改后的中文（不改则省略）\"}]}";
+    "{\"fixes\": [{\"i\": 序号, \"ja\": \"纠正后的日文（不改则省略）\", \"zh\": \"修改后的中文（不改则省略）\"}]}";
 
 const char* kTermsPrompt =
-    "从下面的日语视频字幕里找出人名、团体名、作品名、地名、品牌等专有名词，给出统一的中文译法。"
+    "从下面的日语视频字幕里找出人名、团体名、作品名、地名、品牌等专有名词，给出统一的中文译法，并用一句话概括视频内容。"
     "每条字幕是 \"日文 ｜ 现有中文译文\"（还没翻译时只有日文）。"
     "现有译文里已经有的译法优先沿用其中最常见的一种；不认识的人名照原文保留，不要编造；拿不准的不要列出。"
     "glossary 里已经确定的不用重复。\n"
@@ -64,7 +65,33 @@ const char* kTermsPrompt =
     "例如队名 DeNA 被写成 dna 或 DNA）：wrong 必须是字幕日文里原样出现的字符串，right 是正确写法。"
     "同一个名字在日文里出现了几种写法时，每种错误写法各列一条（大小写不同也算不同写法）。"
     "这些会在全片统一替换，所以只列有把握的专有名词；普通词、术语、只出现一次的错误都不要列（逐行校对会处理）。\n"
-    "只输出 JSON：{\"terms\": [{\"ja\": \"日文\", \"zh\": \"中文\"}], \"asr\": [{\"wrong\": \"错误写法\", \"right\": \"正确写法\"}]}";
+    "只输出 JSON：{\"summary\": \"一句话概括视频内容\", \"terms\": [{\"ja\": \"日文\", \"zh\": \"中文\"}], "
+    "\"asr\": [{\"wrong\": \"错误写法\", \"right\": \"正确写法\"}]}";
+
+// 短且仅由平假名/长音符/标点组成的应答句（如 うん、はい、そう）不可能含专有名词，提取术语时跳过以省 token
+bool isTrivialTermLine(const QString& ja)
+{
+    const QString t = ja.trimmed();
+    if (t.isEmpty() || t.size() > 4)
+        return false;
+    for (QChar c : t) {
+        const ushort u = c.unicode();
+        const bool hira = (u >= 0x3040 && u <= 0x309F) || u == 0x30FC;
+        if (!hira && !c.isPunct() && !c.isSpace())
+            return false;
+    }
+    return true;
+}
+
+QJsonArray compactGlossaryFor(const QList<QPair<QString, QString>>& glossary, const QString& haystack)
+{
+    QJsonArray arr;
+    for (const auto& [ja, zh] : glossary) {
+        if (!ja.isEmpty() && haystack.contains(ja, Qt::CaseInsensitive))
+            arr.append(QJsonArray{ja, zh});
+    }
+    return arr;
+}
 
 constexpr int kReviewChunk = 150; // 校对时每次交给模型的行数
 constexpr int kTermsChunk = 600;  // 提取术语时每次交给模型的行数
@@ -132,7 +159,8 @@ bool Translator::prepare(QString* error, const std::atomic_bool* cancel)
 
 TranslateUsage Translator::usage() const
 {
-    return {m_promptTokens.load(), m_completionTokens.load(), m_requests.load(), m_cacheHits.load(), m_rateLimited.load()};
+    return {m_promptTokens.load(), m_completionTokens.load(), m_cachedTokens.load(),
+            m_requests.load(), m_cacheHits.load(), m_rateLimited.load()};
 }
 
 QStringList Translator::parseReply(const QString& content, int expected)
@@ -216,28 +244,37 @@ Translator::ParsedReview Translator::parseReview(const QString& content, int fir
 
 QJsonArray Translator::buildMessages(const QStringList& lines, const QStringList& before, const QStringList& after) const
 {
+    // system 保持纯静态以最大化云端 Prefix Prompt Caching 命中率；动态术语表按本批命中过滤后放进 user
     QString system = QString::fromUtf8(kTranslatePrompt);
     system += m_config.translateLyrics ? QStringLiteral("5. 英文歌词、英文口号也翻译成中文。\n")
                                        : QStringLiteral("5. 英文歌词、英文口号保留原文，不翻译。\n");
     system += QStringLiteral("日语的语气词、感叹词、应答（うん、あー、いいね、はい 等）一定要译成对应的中文（嗯、啊、不错、是），不要原样返回日文。\n");
     if (m_config.subtitleStyle)
         system += QStringLiteral("6. 每段译文尽量简短，一般不超过 16 个汉字。\n");
-    const QList<QPair<QString, QString>> glossary = this->glossary();
-    if (!glossary.isEmpty()) {
-        system += QStringLiteral("术语表（必须使用这些译法）：");
-        for (const auto& [ja, zh] : glossary)
-            system += QStringLiteral("\n%1 → %2").arg(ja, zh);
-        system += QLatin1Char('\n');
-    }
     system += QStringLiteral("只输出 JSON：{\"t\": [\"第1条译文\", \"第2条译文\", ...]}");
 
     const QList<int> groups = sentenceGroups(lines);
     QJsonArray items;
-    for (int k = 0; k < lines.size(); ++k)
-        items.append(QJsonObject{{QStringLiteral("i"), k}, {QStringLiteral("s"), groups[k]}, {QStringLiteral("ja"), lines[k]}});
-    const QJsonObject payload{{QStringLiteral("before"), QJsonArray::fromStringList(before)},
-                              {QStringLiteral("lines"), items},
-                              {QStringLiteral("after"), QJsonArray::fromStringList(after)}};
+    QString haystack;
+    for (int k = 0; k < lines.size(); ++k) {
+        items.append(QJsonArray{groups[k], lines[k]});
+        haystack += lines[k];
+        haystack += QLatin1Char('\n');
+    }
+    for (const QString& s : before)
+        haystack += s + QLatin1Char('\n');
+    for (const QString& s : after)
+        haystack += s + QLatin1Char('\n');
+
+    QJsonObject payload;
+    const QJsonArray matchedGlossary = compactGlossaryFor(glossary(), haystack);
+    if (!matchedGlossary.isEmpty())
+        payload.insert(QStringLiteral("glossary"), matchedGlossary);
+    if (!before.isEmpty())
+        payload.insert(QStringLiteral("before"), QJsonArray::fromStringList(before));
+    payload.insert(QStringLiteral("lines"), items);
+    if (!after.isEmpty())
+        payload.insert(QStringLiteral("after"), QJsonArray::fromStringList(after));
     return QJsonArray{
         QJsonObject{{QStringLiteral("role"), QStringLiteral("system")}, {QStringLiteral("content"), system}},
         QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
@@ -291,12 +328,17 @@ void Translator::pauseFor(int ms)
 
 bool Translator::waitUntilAllowed(const std::atomic_bool* cancel)
 {
+    bool waited = false;
     while (QDateTime::currentMSecsSinceEpoch() < m_pauseUntil.load()) {
+        waited = true;
         if (cancel && cancel->load())
             return false;
         QThread::msleep(static_cast<unsigned long>(
             qBound(qint64(1), m_pauseUntil.load() - QDateTime::currentMSecsSinceEpoch(), qint64(100))));
     }
+    // 解除全局限速暂停时加入随机抖动，避免多线程同时惊群再次触发 429
+    if (waited && !(cancel && cancel->load()))
+        QThread::msleep(QRandomGenerator::global()->bounded(30, 300));
     return !(cancel && cancel->load());
 }
 
@@ -316,11 +358,15 @@ Translator::Result Translator::post(const QJsonArray& messages, double temperatu
     const QByteArray payload = QJsonDocument(body).toJson(QJsonDocument::Compact);
 
     // 缓存：同样的请求（同一服务、模型、提示词版本和内容）直接用上次的回复
+    // 本地 GGUF 端口每次启动随机变化，用模型文件名作为稳定服务标识以复用缓存
     QString cacheFile;
     if (!m_config.cacheDir.isEmpty()) {
         QCryptographicHash h(QCryptographicHash::Sha1);
         h.addData(kPromptVersion);
-        h.addData(m_config.baseUrl.toUtf8());
+        const QString serviceKey = m_config.localLlmModelPath.isEmpty()
+                                       ? m_config.baseUrl
+                                       : QStringLiteral("local:") + QFileInfo(m_config.localLlmModelPath).fileName();
+        h.addData(serviceKey.toUtf8());
         h.addData(cacheKey);
         cacheFile = m_config.cacheDir + QLatin1Char('/') + QString::fromLatin1(h.result().toHex()) + QStringLiteral(".txt");
         QFile f(cacheFile);
@@ -341,11 +387,11 @@ Translator::Result Translator::post(const QJsonArray& messages, double temperatu
     if (!m_config.apiKey.isEmpty())
         req.setRawHeader("Authorization", "Bearer " + m_config.apiKey.toUtf8());
     req.setTransferTimeout(m_config.timeoutMs);
-    QNetworkReply* reply = threadNam()->post(req, payload);
+    std::unique_ptr<QNetworkReply> reply(threadNam()->post(req, payload));
     ++m_requests;
 
     QEventLoop loop;
-    QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+    QObject::connect(reply.get(), &QNetworkReply::finished, &loop, &QEventLoop::quit);
     QTimer poll;
     QObject::connect(&poll, &QTimer::timeout, &loop, [&] {
         if (cancel && cancel->load())
@@ -354,14 +400,18 @@ Translator::Result Translator::post(const QJsonArray& messages, double temperatu
     poll.start(200);
     if (!reply->isFinished())
         loop.exec();
-    reply->deleteLater();
 
     if (cancel && cancel->load())
         return Result::Canceled;
 
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const QByteArray data = reply->readAll();
-    if (reply->error() != QNetworkReply::NoError || status >= 400) {
+    const QNetworkReply::NetworkError netErr = reply->error();
+    const QString netErrStr = reply->errorString();
+    const QByteArray retryAfterHdr = reply->rawHeader("Retry-After");
+    reply.reset();
+
+    if (netErr != QNetworkReply::NoError || status >= 400) {
         // OpenAI 风格是 {"error":{...}}；Gemini 的兼容接口有时返回 [{"error":{...}}]
         const QJsonDocument errDoc = QJsonDocument::fromJson(data);
         const QJsonObject errObj = errDoc.isArray() ? errDoc.array().at(0).toObject() : errDoc.object();
@@ -369,7 +419,7 @@ Translator::Result Translator::post(const QJsonArray& messages, double temperatu
         if (detail.isEmpty())
             detail = QString::fromUtf8(data.left(300)).trimmed();
         *error = status > 0 ? QStringLiteral("HTTP %1 %2").arg(status).arg(detail)
-                            : QStringLiteral("%1 (%2)").arg(reply->errorString(), m_config.baseUrl);
+                            : QStringLiteral("%1 (%2)").arg(netErrStr, m_config.baseUrl);
         // 服务不认识 reasoning_effort（或这个模型不支持这个取值）：去掉它马上重发，之后都不再带
         if (status == 400 && withReasoning && data.toLower().contains("reasoning")) {
             m_noReasoning = true;
@@ -377,7 +427,7 @@ Translator::Result Translator::post(const QJsonArray& messages, double temperatu
         }
         if (status == 429) {
             ++m_rateLimited;
-            const int wait = parseRetryAfter(reply->rawHeader("Retry-After"), data);
+            const int wait = parseRetryAfter(retryAfterHdr, data);
             if (wait >= 0)
                 pauseFor(qMin(wait, m_config.maxRetryWaitMs));
             return Result::RateLimited;
@@ -387,8 +437,8 @@ Translator::Result Translator::post(const QJsonArray& messages, double temperatu
         if (status == 400 && (data.contains("API_KEY_INVALID") || data.contains("valid API key")
                               || data.contains("API key not valid")))
             return Result::Fatal; // Gemini 的 key 无效返回 400
-        if (status == 0 && (reply->error() == QNetworkReply::ConnectionRefusedError
-                            || reply->error() == QNetworkReply::HostNotFoundError))
+        if (status == 0 && (netErr == QNetworkReply::ConnectionRefusedError
+                            || netErr == QNetworkReply::HostNotFoundError))
             return Result::Fatal;
         return Result::Retryable; // 5xx、超时
     }
@@ -396,6 +446,10 @@ Translator::Result Translator::post(const QJsonArray& messages, double temperatu
     const QJsonObject usage = obj.value(QStringLiteral("usage")).toObject();
     m_promptTokens += usage.value(QStringLiteral("prompt_tokens")).toInteger();
     m_completionTokens += usage.value(QStringLiteral("completion_tokens")).toInteger();
+    // 统计服务端前缀缓存命中 token（OpenAI/Gemini 用 prompt_tokens_details.cached_tokens，DeepSeek 用 prompt_cache_hit_tokens）
+    const qint64 cached = usage.value(QStringLiteral("prompt_tokens_details")).toObject().value(QStringLiteral("cached_tokens")).toInteger()
+                          + usage.value(QStringLiteral("prompt_cache_hit_tokens")).toInteger();
+    m_cachedTokens += cached;
     *content = obj.value(QStringLiteral("choices")).toArray().at(0).toObject().value(QStringLiteral("message"))
                    .toObject().value(QStringLiteral("content")).toString();
     if (content->isEmpty()) {
@@ -525,21 +579,33 @@ QList<int> Translator::applyAsrFixes(QList<Segment>* segments, const QList<QPair
 }
 
 QList<QPair<QString, QString>> Translator::extractTerms(const QList<Segment>& lines, const std::atomic_bool* cancel,
-                                                        QString* error, QList<QPair<QString, QString>>* asr)
+                                                        QString* error, QList<QPair<QString, QString>>* asr,
+                                                        QString* summary, bool* fatalOut)
 {
     if (m_config.localDictMode)
         return {};
     QList<QPair<QString, QString>> found;
-    for (int first = 0; first < lines.size(); first += kTermsChunk) {
+    // 先过滤短的纯平假名应答句，减少无效输入 token
+    QStringList filtered;
+    filtered.reserve(lines.size());
+    for (const Segment& s : lines) {
+        if (isTrivialTermLine(s.ja))
+            continue;
+        filtered << (s.zh.isEmpty() ? s.ja : s.ja + QStringLiteral(" ｜ ") + s.zh);
+    }
+    for (int first = 0; first < filtered.size(); first += kTermsChunk) {
         if (cancel && cancel->load())
             break;
-        QStringList text;
-        for (int i = first; i < qMin(int(lines.size()), first + kTermsChunk); ++i)
-            text << (lines[i].zh.isEmpty() ? lines[i].ja : lines[i].ja + QStringLiteral(" ｜ ") + lines[i].zh);
-        QJsonArray known;
-        for (const auto& [ja, zh] : glossary())
-            known.append(QJsonObject{{QStringLiteral("ja"), ja}, {QStringLiteral("zh"), zh}});
-        const QJsonObject payload{{QStringLiteral("glossary"), known}, {QStringLiteral("lines"), QJsonArray::fromStringList(text)}};
+        const QStringList text = filtered.mid(first, kTermsChunk);
+        QJsonObject payload;
+        const auto curGlossary = glossary();
+        if (!curGlossary.isEmpty()) {
+            QJsonArray known;
+            for (const auto& [ja, zh] : curGlossary)
+                known.append(QJsonArray{ja, zh});
+            payload.insert(QStringLiteral("glossary"), known);
+        }
+        payload.insert(QStringLiteral("lines"), QJsonArray::fromStringList(text));
         const QJsonArray messages{
             QJsonObject{{QStringLiteral("role"), QStringLiteral("system")}, {QStringLiteral("content"), QString::fromUtf8(kTermsPrompt)}},
             QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
@@ -551,11 +617,16 @@ QList<QPair<QString, QString>> Translator::extractTerms(const QList<Segment>& li
         if (content.isEmpty()) {
             if (error)
                 *error = err;
-            if (fatal)
+            if (fatal) {
+                if (fatalOut)
+                    *fatalOut = true;
                 break;
+            }
             continue;
         }
-        const ParsedReview parsed = parseReview(content, 0, 0); // 同样的 {"terms": [...]} 结构
+        const ParsedReview parsed = parseReview(content, 0, 0);
+        if (summary && summary->isEmpty() && !parsed.summary.isEmpty())
+            *summary = parsed.summary;
         addTerms(parsed.terms);
         found += parsed.terms;
         if (asr)
@@ -580,7 +651,7 @@ Translator::Result Translator::translateBatch(const QStringList& lines, const QS
             return Result::Ok;
         *error = QObject::tr("译文条数与原文不一致");
     }
-    return Result::Retryable;
+    return Result::ParseError;
 }
 
 QString Translator::finish(const QString& zh) const
@@ -600,8 +671,8 @@ void Translator::solveRange(const QStringList& all, int offset, int lo, int hi, 
     QStringList zh;
     QString err;
     const Result r = translateBatch(lines, all.mid(from, a - from), all.mid(b, ctx), &zh, &err, cancel);
-    if (r == Result::Fatal || r == Result::Canceled || r == Result::RateLimited) {
-        // 被限速时不再拆分：拆开只会发更多请求。这几行留空，之后可以一键补译
+    if (r == Result::Fatal || r == Result::Canceled || r == Result::RateLimited || r == Result::Retryable) {
+        // 鉴权/限速/5xx超时不再拆分：拆开只会把请求和 token 成倍放大。这几行留空，之后可一键补译
         *stop = r;
         o->error = err;
         return;
@@ -694,24 +765,23 @@ ReviewOutcome Translator::review(QList<Segment>* segments, const std::atomic_boo
     ReviewOutcome out;
     if (m_config.localDictMode)
         return out;
-    // 第一步：整片统一专有名词（长视频分几次，前面定下的带到后面），之后各段校对都用这份术语表
+    // 第一步：整片统一专有名词、收集高频识别错字并顺带生成摘要
     const QList<QPair<QString, QString>> before = terms();
-    extractTerms(*segments, cancel, &out.error, &out.asr);
+    bool extractFatal = false;
+    extractTerms(*segments, cancel, &out.error, &out.asr, &out.summary, &extractFatal);
     for (const auto& t : terms()) {
         if (!before.contains(t))
             out.terms.append(t);
     }
-    if (cancel && cancel->load())
+    if (extractFatal || (cancel && cancel->load()))
         return out;
     // 同一个识别错误整片统一改掉（逐行校对只会改它发现的那几行），改完再逐行校对
     QSet<int> jaChanged;
     for (int i : applyAsrFixes(segments, out.asr))
         jaChanged.insert(i);
 
-    // 第二步：各段并行校对，结果全部回来后再写回（工作期间 segments 只读）
-    QJsonArray glossaryJson;
-    for (const auto& [ja, zh] : glossary())
-        glossaryJson.append(QJsonObject{{QStringLiteral("ja"), ja}, {QStringLiteral("zh"), zh}});
+    // 第二步：各段并行校对，只输出 fixes（去掉无用的 summary/terms，省输出 token）
+    const QList<QPair<QString, QString>> allGlossary = glossary();
     const int chunks = int((segments->size() + kReviewChunk - 1) / kReviewChunk);
     QList<ParsedReview> results(chunks);
     std::atomic_bool stopped{false};
@@ -722,11 +792,17 @@ ReviewOutcome Translator::review(QList<Segment>* segments, const std::atomic_boo
         const int first = c * kReviewChunk;
         const int count = qMin(kReviewChunk, int(segments->size()) - first);
         QJsonArray items;
+        QString haystack;
         for (int i = first; i < first + count; ++i) {
             const Segment& s = (*segments)[i];
-            items.append(QJsonObject{{QStringLiteral("i"), i}, {QStringLiteral("ja"), s.ja}, {QStringLiteral("zh"), s.zh}});
+            items.append(QStringLiteral("%1\t%2\t%3").arg(i).arg(s.ja, s.zh));
+            haystack += s.ja + QLatin1Char('\n');
         }
-        const QJsonObject payload{{QStringLiteral("glossary"), glossaryJson}, {QStringLiteral("lines"), items}};
+        QJsonObject payload;
+        const QJsonArray matchedGlossary = compactGlossaryFor(allGlossary, haystack);
+        if (!matchedGlossary.isEmpty())
+            payload.insert(QStringLiteral("glossary"), matchedGlossary);
+        payload.insert(QStringLiteral("lines"), items);
         const QJsonArray messages{
             QJsonObject{{QStringLiteral("role"), QStringLiteral("system")}, {QStringLiteral("content"), QString::fromUtf8(kReviewPrompt)}},
             QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
@@ -748,6 +824,9 @@ ReviewOutcome Translator::review(QList<Segment>* segments, const std::atomic_boo
     for (int c = 0; c < chunks; ++c)
         pool.start([&runChunk, c] { runChunk(c); });
     pool.waitForDone();
+
+    if (cancel && cancel->load())
+        return out;
 
     for (const ParsedReview& parsed : results) {
         if (out.summary.isEmpty())
@@ -801,10 +880,17 @@ TranslateOutcome Translator::translate(QList<Segment>* segments, const std::func
         return out;
     };
 
-    // 各批互不依赖，并发请求；结果先放进 results，全部结束后再写回（工作期间 segments 只读）
+    // 按连续索引分段切批：分散的漏译行不拼进同一批，避免误合并句号和错配前后文
     QList<QList<int>> batches;
-    for (int b = 0; b < todo.size(); b += m_config.batchSize)
-        batches << todo.mid(b, m_config.batchSize);
+    for (int i = 0; i < todo.size();) {
+        QList<int> batch{todo[i]};
+        ++i;
+        while (i < todo.size() && batch.size() < m_config.batchSize && todo[i] == batch.last() + 1) {
+            batch << todo[i];
+            ++i;
+        }
+        batches << batch;
+    }
     QList<QStringList> results(batches.size());
     std::atomic_bool stopped{false}; // 出现致命错误后不再发新请求
     std::atomic_int done{0};

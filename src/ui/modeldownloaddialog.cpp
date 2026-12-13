@@ -60,6 +60,12 @@ int ModelDownloadDialog::exec()
     return QDialog::exec();
 }
 
+void ModelDownloadDialog::reject()
+{
+    m_manager->cancel();
+    QDialog::reject();
+}
+
 LocalLlmDownloadDialog::LocalLlmDownloadDialog(const QString& modelId, QWidget* parent)
     : QDialog(parent)
     , m_modelId(modelId)
@@ -107,4 +113,10 @@ int LocalLlmDownloadDialog::exec()
 {
     m_downloader->download(m_modelId);
     return QDialog::exec();
+}
+
+void LocalLlmDownloadDialog::reject()
+{
+    m_downloader->cancel();
+    QDialog::reject();
 }

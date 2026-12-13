@@ -2,11 +2,13 @@
 
 #include <QDir>
 #include <QFileInfo>
+#include <QMetaObject>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QProcess>
 #include <QStandardPaths>
 #include <QTemporaryDir>
+#include <QThread>
 #include <functional>
 #include <map>
 #include <mecab.h>
@@ -58,6 +60,38 @@ QList<RubyPart> mergePlain(const QList<RubyPart>& parts)
         else
             out.append(p);
     }
+    return out;
+}
+
+// 解析 MeCab CSV 特征串，正确处理带引号的逗号（如 ","）
+QStringList parseCsvFields(const QString& line)
+{
+    QStringList out;
+    QString cur;
+    bool inQuote = false;
+    for (int i = 0; i < line.size(); ++i) {
+        const QChar c = line[i];
+        if (inQuote) {
+            if (c == QLatin1Char('"')) {
+                if (i + 1 < line.size() && line[i + 1] == QLatin1Char('"')) {
+                    cur += QLatin1Char('"');
+                    ++i;
+                } else {
+                    inQuote = false;
+                }
+            } else {
+                cur += c;
+            }
+        } else if (c == QLatin1Char('"')) {
+            inQuote = true;
+        } else if (c == QLatin1Char(',')) {
+            out << cur;
+            cur.clear();
+        } else {
+            cur += c;
+        }
+    }
+    out << cur;
     return out;
 }
 
@@ -167,6 +201,38 @@ bool dictionaryReady()
     return QFileInfo(dictionaryDir() + QStringLiteral("/sys.dic")).size() > 1024 * 1024;
 }
 
+// 解析 MeCab CSV 特征串，正确处理带引号的逗号（如 ","）
+QStringList parseCsvFields(const QString& line)
+{
+    QStringList out;
+    QString cur;
+    bool inQuote = false;
+    for (int i = 0; i < line.size(); ++i) {
+        const QChar c = line[i];
+        if (inQuote) {
+            if (c == QLatin1Char('"')) {
+                if (i + 1 < line.size() && line[i + 1] == QLatin1Char('"')) {
+                    cur += QLatin1Char('"');
+                    ++i;
+                } else {
+                    inQuote = false;
+                }
+            } else {
+                cur += c;
+            }
+        } else if (c == QLatin1Char('"')) {
+            inQuote = true;
+        } else if (c == QLatin1Char(',')) {
+            out << cur;
+            cur.clear();
+        } else {
+            cur += c;
+        }
+    }
+    out << cur;
+    return out;
+}
+
 } // namespace Furigana
 
 FuriganaTagger& FuriganaTagger::instance()
@@ -199,7 +265,8 @@ bool FuriganaTagger::load(const QString& dicDir, QString* error)
     char* argv[] = {prog, r, rc.data(), d, dir.data()};
     m_tagger.reset(MeCab::createTagger(5, argv));
     if (!m_tagger) {
-        *error = QStringLiteral("MeCab: %1").arg(QString::fromUtf8(MeCab::getTaggerError()));
+        if (error)
+            *error = QStringLiteral("MeCab: %1").arg(QString::fromUtf8(MeCab::getTaggerError()));
         return false;
     }
     return true;
@@ -207,29 +274,45 @@ bool FuriganaTagger::load(const QString& dicDir, QString* error)
 
 QList<RubyPart> FuriganaTagger::annotate(const QString& text)
 {
-    QMutexLocker lock(&m_mutex);
-    if (!m_tagger || text.isEmpty())
+    if (text.isEmpty())
         return {{text, QString()}};
-    if (auto it = m_cache.constFind(text); it != m_cache.cend())
-        return *it;
-    const QByteArray utf8 = text.toUtf8();
+    struct RawToken {
+        QString space;
+        QString surface;
+        QString reading;
+    };
+    QList<RawToken> tokens;
+    {
+        QMutexLocker lock(&m_mutex);
+        if (!m_tagger)
+            return {{text, QString()}};
+        if (auto it = m_cache.constFind(text); it != m_cache.cend())
+            return *it;
+        const QByteArray utf8 = text.toUtf8();
+        for (const MeCab::Node* n = m_tagger->parseToNode(utf8.constData(), utf8.size()); n; n = n->next) {
+            if (n->stat == MECAB_BOS_NODE || n->stat == MECAB_EOS_NODE)
+                continue;
+            const QString space = QString::fromUtf8(n->surface - (n->rlength - n->length), int(n->rlength - n->length));
+            const QString surface = QString::fromUtf8(n->surface, int(n->length));
+            const QStringList feature = parseCsvFields(QString::fromUtf8(n->feature));
+            const QString reading = feature.size() > 7 && feature[7] != QLatin1String("*") ? feature[7] : QString();
+            tokens.append({space, surface, reading});
+        }
+    }
+    // 对齐与合并在锁外执行，避免阻塞后台查词/翻译线程
     QList<RubyPart> parts;
-    for (const MeCab::Node* n = m_tagger->parseToNode(utf8.constData(), utf8.size()); n; n = n->next) {
-        if (n->stat == MECAB_BOS_NODE || n->stat == MECAB_EOS_NODE)
-            continue;
-        // rlength 包含词前面的空白：保留原文里的空格
-        const QString space = QString::fromUtf8(n->surface - (n->rlength - n->length), int(n->rlength - n->length));
-        if (!space.isEmpty())
-            parts.append({space, QString()});
-        const QString surface = QString::fromUtf8(n->surface, int(n->length));
-        const QStringList feature = QString::fromUtf8(n->feature).split(QLatin1Char(','));
-        const QString reading = feature.size() > 7 && feature[7] != QLatin1String("*") ? feature[7] : QString();
-        parts += Furigana::align(surface, reading);
+    for (const RawToken& tk : tokens) {
+        if (!tk.space.isEmpty())
+            parts.append({tk.space, QString()});
+        parts += Furigana::align(tk.surface, tk.reading);
     }
     parts = mergePlain(parts);
-    if (m_cache.size() > 20000)
-        m_cache.clear();
-    m_cache.insert(text, parts);
+    {
+        QMutexLocker lock(&m_mutex);
+        if (m_cache.size() > 20000)
+            m_cache.clear();
+        m_cache.insert(text, parts);
+    }
     return parts;
 }
 
@@ -247,7 +330,7 @@ QList<Morpheme> FuriganaTagger::tokenize(const QString& text)
         const QString space = QString::fromUtf8(n->surface - (n->rlength - n->length), int(n->rlength - n->length));
         offset += int(space.size());
         const QString surface = QString::fromUtf8(n->surface, int(n->length));
-        const QStringList f = QString::fromUtf8(n->feature).split(QLatin1Char(','));
+        const QStringList f = parseCsvFields(QString::fromUtf8(n->feature));
         Morpheme m;
         m.surface = surface;
         m.pos = f.size() > 0 && f[0] != QLatin1String("*") ? f[0] : QString();
@@ -267,6 +350,15 @@ DictionaryDownloader::DictionaryDownloader(QObject* parent)
 {
 }
 
+DictionaryDownloader::~DictionaryDownloader()
+{
+    cancel();
+    if (m_worker) {
+        m_worker->wait();
+        delete m_worker;
+    }
+}
+
 void DictionaryDownloader::start()
 {
     m_canceled = false;
@@ -279,18 +371,27 @@ void DictionaryDownloader::start()
     }
     QNetworkRequest req(QUrl(QString::fromLatin1(kDictionaryUrl)));
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    req.setTransferTimeout(60000);
     m_reply = m_nam->get(req);
-    connect(m_reply, &QNetworkReply::readyRead, this, [this] { m_file.write(m_reply->readAll()); });
+    connect(m_reply, &QNetworkReply::readyRead, this, [this] {
+        const QByteArray chunk = m_reply->readAll();
+        if (!chunk.isEmpty() && m_file.write(chunk) != chunk.size())
+            m_reply->abort();
+    });
     connect(m_reply, &QNetworkReply::downloadProgress, this, &DictionaryDownloader::progress);
     connect(m_reply, &QNetworkReply::finished, this, [this] {
         QNetworkReply* reply = m_reply;
         m_reply = nullptr;
         reply->deleteLater();
-        m_file.write(reply->readAll());
+        const QByteArray tail = reply->readAll();
+        const bool writeOk = tail.isEmpty() || m_file.write(tail) == tail.size();
         m_file.close();
-        if (m_canceled || reply->error() != QNetworkReply::NoError) {
+        if (m_canceled || !writeOk || reply->error() != QNetworkReply::NoError) {
+            const QString err = m_canceled ? QString()
+                                           : (!writeOk ? tr("写入磁盘失败：%1").arg(m_file.errorString())
+                                                       : tr("字典下载失败：%1").arg(reply->errorString()));
             m_file.remove();
-            emit finished(false, m_canceled ? QString() : tr("字典下载失败：%1").arg(reply->errorString()));
+            emit finished(false, err);
             return;
         }
         extract(m_file.fileName());
@@ -299,33 +400,72 @@ void DictionaryDownloader::start()
 
 void DictionaryDownloader::extract(const QString& archive)
 {
-    // 用系统自带的 tar 解压（macOS、Windows 10 及以后都有），只取出 dicdir
-    QTemporaryDir tmp;
-    QProcess tar;
-    tar.start(QStringLiteral("tar"), {QStringLiteral("-xzf"), archive, QStringLiteral("-C"), tmp.path()});
-    tar.waitForFinished(120000);
-    QFile::remove(archive);
-    const QString dicdir = tmp.filePath(QStringLiteral("ipadic-1.0.0/ipadic/dicdir"));
-    if (tar.exitCode() != 0 || !QFileInfo::exists(dicdir + QStringLiteral("/sys.dic"))) {
-        emit finished(false, tr("字典解压失败：%1").arg(QString::fromUtf8(tar.readAllStandardError()).trimmed()));
-        return;
+    if (m_worker) {
+        m_worker->wait();
+        delete m_worker;
+        m_worker = nullptr;
     }
     const QString target = Furigana::dictionaryDir();
-    QDir(target).removeRecursively();
-    QDir().mkpath(target);
-    for (const QFileInfo& f : QDir(dicdir).entryInfoList(QDir::Files)) {
-        if (!QFile::copy(f.absoluteFilePath(), target + QLatin1Char('/') + f.fileName())) {
-            emit finished(false, tr("无法保存字典文件：%1").arg(f.fileName()));
+    // 放进后台线程解压与复制，避免阻塞 UI 线程
+    m_worker = QThread::create([this, archive, target] {
+        QTemporaryDir tmp;
+        if (!tmp.isValid()) {
+            QFile::remove(archive);
+            QMetaObject::invokeMethod(this, [this] { emit finished(false, tr("无法创建临时解压目录")); }, Qt::QueuedConnection);
             return;
         }
-    }
-    emit finished(true, QString());
+        QProcess tar;
+        tar.start(QStringLiteral("tar"), {QStringLiteral("-xzf"), archive, QStringLiteral("-C"), tmp.path()});
+        bool tarDone = false;
+        for (int waited = 0; waited < 120000; waited += 200) {
+            if (m_canceled) {
+                tar.kill();
+                tar.waitForFinished(2000);
+                break;
+            }
+            if (tar.waitForFinished(200)) {
+                tarDone = true;
+                break;
+            }
+        }
+        if (!tarDone && tar.state() != QProcess::NotRunning) {
+            tar.kill();
+            tar.waitForFinished(2000);
+        }
+        QFile::remove(archive);
+        if (m_canceled) {
+            QMetaObject::invokeMethod(this, [this] { emit finished(false, QString()); }, Qt::QueuedConnection);
+            return;
+        }
+        const QString dicdir = tmp.filePath(QStringLiteral("ipadic-1.0.0/ipadic/dicdir"));
+        if (!tarDone || tar.exitStatus() != QProcess::NormalExit || tar.exitCode() != 0
+            || !QFileInfo::exists(dicdir + QStringLiteral("/sys.dic"))) {
+            const QString detail = QString::fromUtf8(tar.readAllStandardError()).trimmed();
+            const QString err = tr("字典解压失败：%1").arg(detail.isEmpty() ? tar.errorString() : detail);
+            QMetaObject::invokeMethod(this, [this, err] { emit finished(false, err); }, Qt::QueuedConnection);
+            return;
+        }
+        QDir(target).removeRecursively();
+        QDir().mkpath(target);
+        for (const QFileInfo& f : QDir(dicdir).entryInfoList(QDir::Files)) {
+            if (m_canceled) {
+                QMetaObject::invokeMethod(this, [this] { emit finished(false, QString()); }, Qt::QueuedConnection);
+                return;
+            }
+            if (!QFile::copy(f.absoluteFilePath(), target + QLatin1Char('/') + f.fileName())) {
+                const QString err = tr("无法保存字典文件：%1").arg(f.fileName());
+                QMetaObject::invokeMethod(this, [this, err] { emit finished(false, err); }, Qt::QueuedConnection);
+                return;
+            }
+        }
+        QMetaObject::invokeMethod(this, [this] { emit finished(true, QString()); }, Qt::QueuedConnection);
+    });
+    m_worker->start();
 }
 
 void DictionaryDownloader::cancel()
 {
-    if (m_reply) {
-        m_canceled = true;
+    m_canceled = true;
+    if (m_reply)
         m_reply->abort();
-    }
 }

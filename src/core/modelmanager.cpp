@@ -77,11 +77,14 @@ void ModelManager::download(const QString& id)
 
     QNetworkRequest req(url);
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    req.setTransferTimeout(60000);
     if (m_resumeOffset > 0)
         req.setRawHeader("Range", "bytes=" + QByteArray::number(m_resumeOffset) + "-");
     m_reply = m_nam->get(req);
 
-    auto ensureOpened = [this]() -> bool {
+    auto writeFailed = std::make_shared<bool>(false);
+    auto writeErr = std::make_shared<QString>();
+    auto ensureOpened = [this, writeFailed, writeErr]() -> bool {
         if (m_opened)
             return true;
         const int status = m_reply ? m_reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() : 0;
@@ -91,15 +94,27 @@ void ModelManager::download(const QString& id)
             m_resumeOffset = 0;
             m_opened = m_file.open(QIODevice::WriteOnly | QIODevice::Truncate);
         }
+        if (!m_opened) {
+            *writeFailed = true;
+            *writeErr = m_file.errorString();
+        }
         return m_opened;
     };
 
-    connect(m_reply, &QNetworkReply::readyRead, this, [this, ensureOpened] {
+    connect(m_reply, &QNetworkReply::readyRead, this, [this, ensureOpened, writeFailed, writeErr] {
         const int status = m_reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         if (status >= 400)
             return;
-        if (ensureOpened())
-            m_file.write(m_reply->readAll());
+        if (!ensureOpened()) {
+            m_reply->abort();
+            return;
+        }
+        const QByteArray chunk = m_reply->readAll();
+        if (!chunk.isEmpty() && m_file.write(chunk) != chunk.size()) {
+            *writeFailed = true;
+            *writeErr = m_file.errorString();
+            m_reply->abort();
+        }
     });
     connect(m_reply, &QNetworkReply::downloadProgress, this, [this](qint64 received, qint64 total) {
         const int status = m_reply ? m_reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() : 0;
@@ -107,15 +122,21 @@ void ModelManager::download(const QString& id)
         const double secs = m_timer.elapsed() / 1000.0;
         emit progress(base + received, total > 0 ? base + total : 0, secs > 0 ? received / secs : 0);
     });
-    connect(m_reply, &QNetworkReply::finished, this, [this, target, partPath, ensureOpened] {
+    connect(m_reply, &QNetworkReply::finished, this, [this, target, partPath, ensureOpened, writeFailed, writeErr] {
         QNetworkReply* reply = m_reply;
         m_reply = nullptr;
         reply->deleteLater();
         const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        if (!m_canceled && reply->error() == QNetworkReply::NoError && status < 400) {
-            if (ensureOpened())
-                m_file.write(reply->readAll());
+        if (!m_canceled && !*writeFailed && reply->error() == QNetworkReply::NoError && status < 400) {
+            const QByteArray tail = reply->readAll();
+            if (!ensureOpened() || (!tail.isEmpty() && m_file.write(tail) != tail.size())) {
+                *writeFailed = true;
+                *writeErr = m_file.errorString();
+            }
+        }
+        if (m_file.isOpen())
             m_file.close();
+        if (!m_canceled && !*writeFailed && reply->error() == QNetworkReply::NoError && status < 400) {
             QFile::remove(target);
             if (!m_file.rename(target)) {
                 emit finished(false, tr("无法保存模型文件：%1").arg(target));
@@ -124,12 +145,13 @@ void ModelManager::download(const QString& id)
             emit finished(true, QString());
             return;
         }
-        if (m_file.isOpen())
-            m_file.close();
         // 416 说明本地 .part 已过期或越界，删掉以便下次重下；取消或网络中断则保留 .part 支持续传
         if (status == 416)
             QFile::remove(partPath);
-        emit finished(false, m_canceled ? QString() : tr("模型下载失败：%1").arg(reply->errorString()));
+        const QString err = m_canceled ? QString()
+                                       : (*writeFailed ? tr("写入磁盘失败：%1").arg(*writeErr)
+                                                       : tr("模型下载失败：%1").arg(reply->errorString()));
+        emit finished(false, err);
     });
 }
 

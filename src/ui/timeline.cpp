@@ -37,6 +37,8 @@ QRectF Timeline::track() const
 qint64 Timeline::msAt(qreal x) const
 {
     const QRectF t = track();
+    if (t.width() <= 0)
+        return 0;
     return qint64(qBound(0.0, (x - t.left()) / t.width(), 1.0) * m_duration);
 }
 

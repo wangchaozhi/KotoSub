@@ -20,4 +20,5 @@ signals:
 
 private:
     QNetworkAccessManager* m_nam;
+    bool m_checking = false;
 };
