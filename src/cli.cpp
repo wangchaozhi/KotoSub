@@ -59,6 +59,7 @@ int runCli(int argc, char** argv)
     p.addOption({QStringLiteral("model-file"), QStringLiteral("直接指定 ggml 模型文件（试用其他 whisper 模型）"), QStringLiteral("path")});
     p.addOption({QStringLiteral("no-vad"), QStringLiteral("关闭 Silero VAD 语音活动检测")});
     p.addOption({QStringLiteral("no-translate"), QStringLiteral("只识别，不翻译")});
+    p.addOption({QStringLiteral("translate-after-asr"), QStringLiteral("等日文全部识别完成后再一次性翻译（更省 API Token）")});
     p.addOption({QStringLiteral("no-review"), QStringLiteral("翻译后不做全片校对（统一人名、纠正识别错误）")});
     p.addOption({QStringLiteral("no-cache"), QStringLiteral("不使用翻译缓存")});
     p.addOption({QStringLiteral("decode"), QStringLiteral("解码策略：greedy / nofallback / beam / beamfallback"), QStringLiteral("mode")});
@@ -82,6 +83,7 @@ int runCli(int argc, char** argv)
     o.modelPath = modelFile.isEmpty() ? ModelManager::modelPath(modelId) : QFileInfo(modelFile).absoluteFilePath();
     o.vad = !p.isSet(QStringLiteral("no-vad")) && Settings::vadEnabled();
     o.translate = !p.isSet(QStringLiteral("no-translate"));
+    o.translateAfterAsr = p.isSet(QStringLiteral("translate-after-asr")) || Settings::translateAfterAsr();
     const QString decode = p.value(QStringLiteral("decode"));
     if (decode == QLatin1String("nofallback"))
         o.decoding = Transcriber::Decoding::GreedyNoFallback;

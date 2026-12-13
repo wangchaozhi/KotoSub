@@ -84,7 +84,8 @@ public:
 
     // 全片校对：把所有日文和译文交给模型，统一人名等专有名词、结合上下文纠正识别错误，
     // 只改需要改的行（改过的行在 jaOriginal / zhOriginal 里保留原来的内容）。长视频分段进行，前面找到的术语带到后面
-    ReviewOutcome review(QList<Segment>* segments, const std::atomic_bool* cancel);
+    // skipExtractTerms = true 时跳过第一步术语提取（例如识别完成后已提前做过全片纯日文术语提取）
+    ReviewOutcome review(QList<Segment>* segments, const std::atomic_bool* cancel, bool skipExtractTerms = false);
 
     TranslateUsage usage() const;
 

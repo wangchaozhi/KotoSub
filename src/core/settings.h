@@ -66,6 +66,8 @@ bool translateLyrics(); // 英文歌词、口号也翻译（默认保留原文�
 void setTranslateLyrics(bool on);
 bool reviewEnabled();   // 翻译后全片校对：统一专有名词、纠正识别错误（默认开）
 void setReviewEnabled(bool on);
+bool translateAfterAsr(); // 等日文全部识别完成后再一次性翻译（更省 token、术语更一致）
+void setTranslateAfterAsr(bool on);
 
 // 每行 "日文=中文"
 QString glossaryText();

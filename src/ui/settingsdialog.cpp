@@ -244,6 +244,9 @@ SettingsDialog::SettingsDialog(QWidget* parent)
     m_lyrics->setChecked(Settings::translateLyrics());
     m_review = new QCheckBox(tr("翻译后全片校对：统一人名等专有名词、纠正识别错误（多 1～2 次请求）"), this);
     m_review->setChecked(Settings::reviewEnabled());
+    m_translateAfterAsr = new QCheckBox(tr("识别完成后再统一翻译（更省 API Token，全片术语更一致）"), this);
+    m_translateAfterAsr->setToolTip(tr("先等日文全部识别完，集中满批并发翻译，提高云端前缀缓存命中率并提前统一全片术语"));
+    m_translateAfterAsr->setChecked(Settings::translateAfterAsr());
 
     auto* translateBox = new QGroupBox(tr("翻译"), this);
     m_translateForm = new QFormLayout(translateBox);
@@ -263,6 +266,7 @@ SettingsDialog::SettingsDialog(QWidget* parent)
     tf->addRow(QString(), m_style);
     tf->addRow(QString(), m_lyrics);
     tf->addRow(QString(), m_review);
+    tf->addRow(QString(), m_translateAfterAsr);
 
     // 识别
     m_asrModel = new QComboBox(this);
@@ -554,6 +558,7 @@ void SettingsDialog::accept()
     Settings::setSubtitleStyle(m_style->isChecked());
     Settings::setTranslateLyrics(m_lyrics->isChecked());
     Settings::setReviewEnabled(m_review->isChecked());
+    Settings::setTranslateAfterAsr(m_translateAfterAsr->isChecked());
     Settings::setAsrModel(m_asrModel->currentData().toString());
     Settings::setVadEnabled(m_vad->isChecked());
     Settings::setOutputFormat(SubtitleWriter::Format(m_format->currentData().toInt()));

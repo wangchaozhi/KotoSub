@@ -162,7 +162,8 @@ void Pipeline::runAll(const PipelineOptions& o)
 
     Translator translator(o.translator);
     std::atomic_bool stopped{false};
-    if (o.translate) {
+    const bool streamTranslate = o.translate && !o.translateAfterAsr;
+    if (streamTranslate) {
         QString prepErr;
         if (!translator.prepare(&prepErr, &m_cancel)) {
             stopped = true;
@@ -180,7 +181,7 @@ void Pipeline::runAll(const PipelineOptions& o)
     QHash<int, QString> zh;
     bool termsStarted = false;
     QList<int> pending; // 已定稿、还没提交翻译的行
-    if (o.translate) {
+    if (streamTranslate) {
         for (const Segment& s : all) {
             if (needsTranslation(s))
                 pending << s.id;
@@ -195,7 +196,7 @@ void Pipeline::runAll(const PipelineOptions& o)
         return ids;
     };
     auto submit = [&](bool flush) {
-        if (!o.translate || stopped || pending.isEmpty())
+        if (!streamTranslate || stopped || pending.isEmpty())
             return;
         if (!flush && pending.size() < batch + slack + ctx)
             return;
@@ -248,13 +249,13 @@ void Pipeline::runAll(const PipelineOptions& o)
         for (Segment& s : fresh) {
             s.id = int(all.size());
             all.append(s);
-            if (o.translate)
+            if (streamTranslate)
                 pending << s.id;
         }
         emit linesAdded(fresh);
         // 长视频：攒够 60 行就先提取一次人名等专有名词，之后的翻译都用统一译法。
         // 短视频不提前提取：术语回来时大部分行已经翻完了，反正最后的全片校对还会再提取一次
-        if (o.translate && !termsStarted && all.size() >= 60 && result.mediaDuration >= kEarlyTermsMinSeconds) {
+        if (streamTranslate && !termsStarted && all.size() >= 60 && result.mediaDuration >= kEarlyTermsMinSeconds) {
             termsStarted = true;
             const QList<Segment> snapshot = all;
             pool.start([&, snapshot] {
@@ -393,8 +394,8 @@ void Pipeline::runAll(const PipelineOptions& o)
     }
     result.transcribeSeconds = timer.restart() / 1000.0;
 
-    // 4. 等剩下的翻译完成：失败不丢弃识别结果，交给界面提示和重试
-    if (o.translate) {
+    // 4. 边识别边翻译模式：等剩下的翻译完成
+    if (streamTranslate) {
         enter(Translating);
         submit(true);
         const int total = int(all.size());
@@ -418,13 +419,66 @@ void Pipeline::runAll(const PipelineOptions& o)
     fixTiming(&lines); // 分段识别、优先识别时不同段的行可能在交界处重叠
 
     if (o.translate) {
+        bool preExtractedTerms = false;
+        // 识别完成后一次性翻译模式：先纯日文提取全片术语 & 纠正高频识别错字，再满批并发翻译（更省 token、前缀缓存命中率更高）
+        if (o.translateAfterAsr) {
+            enter(Translating);
+            QString prepErr;
+            if (!translator.prepare(&prepErr, &m_cancel)) {
+                result.translateError = classifyError(prepErr);
+                result.lastTranslateError = prepErr;
+            } else {
+                if (!o.translator.localDictMode && lines.size() >= 20) {
+                    QString termErr;
+                    bool termFatal = false;
+                    result.review.terms
+                        = translator.extractTerms(lines, &m_cancel, &termErr, &result.review.asr, &result.review.summary, &termFatal);
+                    if (m_cancel) {
+                        emit canceled();
+                        return;
+                    }
+                    if (termFatal) {
+                        result.translateError = classifyError(termErr);
+                        result.lastTranslateError = termErr;
+                    } else {
+                        preExtractedTerms = true;
+                        const QList<int> fixedIdx = Translator::applyAsrFixes(&lines, result.review.asr);
+                        result.review.jaFixed = int(fixedIdx.size());
+                        if (!fixedIdx.isEmpty())
+                            emit segmentsUpdated(lines);
+                    }
+                }
+                if (!result.translateError.isError()) {
+                    const TranslateOutcome t = translator.translate(
+                        &lines, [&](double p) { report(Translating, p); }, &m_cancel);
+                    if (m_cancel) {
+                        emit canceled();
+                        return;
+                    }
+                    result.translateError = t.fatal;
+                    result.lastTranslateError = t.lastError;
+                    emit segmentsUpdated(lines);
+                }
+            }
+            result.translateSeconds = timer.restart() / 1000.0;
+        }
         // 5. 全片校对：统一专有名词、纠正识别错误（失败不影响已有译文）
         if (o.review && !result.translateError.isError()) {
             enter(Reviewing);
-            result.review = translator.review(&lines, &m_cancel);
+            const ReviewOutcome rev = translator.review(&lines, &m_cancel, preExtractedTerms);
             if (m_cancel) {
                 emit canceled();
                 return;
+            }
+            if (preExtractedTerms) {
+                if (result.review.summary.isEmpty())
+                    result.review.summary = rev.summary;
+                result.review.jaFixed += rev.jaFixed;
+                result.review.zhFixed += rev.zhFixed;
+                if (!rev.error.isEmpty())
+                    result.review.error = rev.error;
+            } else {
+                result.review = rev;
             }
             result.reviewSeconds = timer.restart() / 1000.0;
         }

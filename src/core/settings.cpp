@@ -249,6 +249,16 @@ void setReviewEnabled(bool on)
     QSettings().setValue(QStringLiteral("translate/review"), on);
 }
 
+bool translateAfterAsr()
+{
+    return QSettings().value(QStringLiteral("translate/afterAsr"), false).toBool();
+}
+
+void setTranslateAfterAsr(bool on)
+{
+    QSettings().setValue(QStringLiteral("translate/afterAsr"), on);
+}
+
 QString glossaryText()
 {
     return QSettings().value(QStringLiteral("translate/glossary")).toString();

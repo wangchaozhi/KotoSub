@@ -777,25 +777,27 @@ Translator::BatchOutcome Translator::translateLines(const QStringList& lines, co
     return o;
 }
 
-ReviewOutcome Translator::review(QList<Segment>* segments, const std::atomic_bool* cancel)
+ReviewOutcome Translator::review(QList<Segment>* segments, const std::atomic_bool* cancel, bool skipExtractTerms)
 {
     ReviewOutcome out;
     if (m_config.localDictMode)
         return out;
-    // 第一步：整片统一专有名词、收集高频识别错字并顺带生成摘要
-    const QList<QPair<QString, QString>> before = terms();
-    bool extractFatal = false;
-    extractTerms(*segments, cancel, &out.error, &out.asr, &out.summary, &extractFatal);
-    for (const auto& t : terms()) {
-        if (!before.contains(t))
-            out.terms.append(t);
-    }
-    if (extractFatal || (cancel && cancel->load()))
-        return out;
-    // 同一个识别错误整片统一改掉（逐行校对只会改它发现的那几行），改完再逐行校对
     QSet<int> jaChanged;
-    for (int i : applyAsrFixes(segments, out.asr))
-        jaChanged.insert(i);
+    if (!skipExtractTerms) {
+        // 第一步：整片统一专有名词、收集高频识别错字并顺带生成摘要
+        const QList<QPair<QString, QString>> before = terms();
+        bool extractFatal = false;
+        extractTerms(*segments, cancel, &out.error, &out.asr, &out.summary, &extractFatal);
+        for (const auto& t : terms()) {
+            if (!before.contains(t))
+                out.terms.append(t);
+        }
+        if (extractFatal || (cancel && cancel->load()))
+            return out;
+        // 同一个识别错误整片统一改掉（逐行校对只会改它发现的那几行），改完再逐行校对
+        for (int i : applyAsrFixes(segments, out.asr))
+            jaChanged.insert(i);
+    }
 
     // 第二步：各段并行校对，只输出 fixes（去掉无用的 summary/terms，省输出 token）
     const QList<QPair<QString, QString>> allGlossary = glossary();

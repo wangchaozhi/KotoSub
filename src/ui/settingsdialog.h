@@ -77,6 +77,7 @@ private:
     QCheckBox* m_style;
     QCheckBox* m_lyrics;
     QCheckBox* m_review;
+    QCheckBox* m_translateAfterAsr;
     QCheckBox* m_autoStart;
     QCheckBox* m_closeToTray;
     QString m_loadedProvider;
