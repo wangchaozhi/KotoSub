@@ -12,11 +12,12 @@ class QNetworkReply;
 
 // whisper.cpp 的 ggml 模型：存放在 AppDataLocation/models，首次使用时下载
 struct ModelInfo {
-    QString id;        // large-v3-turbo / large-v3-turbo-q8_0 / kotoba-v2.0 / kotoba-v2.0-q5_0 / medium / small
-    QString label;     // 界面显示
-    QString fileName;  // ggml-large-v3-turbo.bin
-    QString url;       // Hugging Face 直链
-    qint64 approxSize; // 字节，用于提示
+    QString id;          // large-v3-turbo / large-v3-turbo-q8_0 / kotoba-v2.0 / kotoba-v2.0-q5_0 / medium / small
+    QString label;       // 界面显示
+    QString description; // 模型特点与适用场景简介
+    QString fileName;    // ggml-large-v3-turbo.bin
+    QString url;         // Hugging Face 直链
+    qint64 approxSize;   // 字节，用于提示
 };
 
 class ModelManager : public QObject {

@@ -2,6 +2,7 @@
 
 #include "core/modelmanager.h"
 #include "core/settings.h"
+#include "modeldownloaddialog.h"
 #include "settingsdialog.h"
 
 #include <QButtonGroup>
@@ -425,13 +426,20 @@ DropPage::DropPage(QWidget* parent)
     auto* asrLbl = new QLabel(tr("识别"), this);
     asrLbl->setForegroundRole(QPalette::PlaceholderText);
     m_asrCombo = new QComboBox(this);
-    for (const ModelInfo& m : ModelManager::models())
-        m_asrCombo->addItem(m.id, m.id);
     m_asrCombo->setToolTip(tr("切换语音识别模型"));
-    connect(m_asrCombo, &QComboBox::currentIndexChanged, this, [this] {
-        const QString id = m_asrCombo->currentData().toString();
-        if (!id.isEmpty())
-            Settings::setAsrModel(id);
+    connect(m_asrCombo, &QComboBox::activated, this, [this](int index) {
+        const QString id = m_asrCombo->itemData(index).toString();
+        if (id.isEmpty())
+            return;
+        if (!ModelManager::isDownloaded(id)) {
+            ModelDownloadDialog dlg(id, this);
+            if (dlg.exec() != QDialog::Accepted) {
+                refreshSummary();
+                return;
+            }
+        }
+        Settings::setAsrModel(id);
+        refreshSummary();
     });
 
     auto* provLbl = new QLabel(tr("翻译"), this);
@@ -529,9 +537,18 @@ void DropPage::showUpdate(const QString& version, const QString& url)
 void DropPage::refreshSummary()
 {
     const QSignalBlocker b1(m_asrCombo);
-    const int asrIdx = m_asrCombo->findData(Settings::asrModel());
+    m_asrCombo->clear();
+    for (const ModelInfo& m : ModelManager::models()) {
+        const bool ok = ModelManager::isDownloaded(m.id);
+        const QString text = ok ? m.id : tr("%1（未下载）").arg(m.id);
+        m_asrCombo->addItem(text, m.id);
+        m_asrCombo->setItemData(m_asrCombo->count() - 1, m.description, Qt::ToolTipRole);
+    }
+    const QString curAsr = Settings::asrModel();
+    const int asrIdx = m_asrCombo->findData(curAsr);
     if (asrIdx >= 0)
         m_asrCombo->setCurrentIndex(asrIdx);
+    m_asrCombo->setToolTip(ModelManager::find(curAsr).description);
 
     const QSignalBlocker b2(m_providerCombo);
     m_providerCombo->clear();

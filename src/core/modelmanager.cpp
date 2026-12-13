@@ -29,16 +29,22 @@ const QList<ModelInfo>& ModelManager::models()
 {
     static const QList<ModelInfo> list = {
         {QStringLiteral("large-v3-turbo"), tr("高精度（large-v3-turbo，推荐）"),
+         tr("综合最稳：日英混杂、歌词、综艺与精确词级时间轴首选（约 1.6 GB）"),
          QStringLiteral("ggml-large-v3-turbo.bin"), kWhisperBase + QStringLiteral("ggml-large-v3-turbo.bin"), 1624555275},
-        {QStringLiteral("large-v3-turbo-q8_0"), tr("高精度轻量（large-v3-turbo Q8，体积减半）"),
+        {QStringLiteral("large-v3-turbo-q8_0"), tr("高精度轻量（large-v3-turbo Q8）"),
+         tr("与 large-v3-turbo 精度几乎一致，体积与内存占用减半（约 874 MB）"),
          QStringLiteral("ggml-large-v3-turbo-q8_0.bin"), kWhisperBase + QStringLiteral("ggml-large-v3-turbo-q8_0.bin"), 874188075},
-        {QStringLiteral("kotoba-v2.0"), tr("日语专精（kotoba-whisper-v2.0，纯日语推荐）"),
+        {QStringLiteral("kotoba-v2.0"), tr("日语专精（kotoba-whisper-v2.0）"),
+         tr("日语专用微调：纯日语访谈、日剧、播客的汉字与口语更地道（约 1.5 GB）"),
          QStringLiteral("ggml-kotoba-whisper-v2.0.bin"), kKotobaBase + QStringLiteral("ggml-kotoba-whisper-v2.0.bin"), 1519521155},
         {QStringLiteral("kotoba-v2.0-q5_0"), tr("日语专精轻量（kotoba-whisper-v2.0 Q5）"),
+         tr("日语专用轻量版：纯日语高准确率，下载更快、显存占用更低（约 538 MB）"),
          QStringLiteral("ggml-kotoba-whisper-v2.0-q5_0.bin"), kKotobaBase + QStringLiteral("ggml-kotoba-whisper-v2.0-q5_0.bin"), 537819875},
         {QStringLiteral("medium"), tr("均衡（medium）"),
+         tr("经典均衡模型：速度与精度折中，适合中低配设备（约 1.5 GB）"),
          QStringLiteral("ggml-medium.bin"), kWhisperBase + QStringLiteral("ggml-medium.bin"), 1533763059},
         {QStringLiteral("small"), tr("快速（small）"),
+         tr("极速轻量：仅约 488 MB，适合低配设备或快速预览草稿"),
          QStringLiteral("ggml-small.bin"), kWhisperBase + QStringLiteral("ggml-small.bin"), 487601967},
     };
     return list;

@@ -18,8 +18,8 @@ ModelDownloadDialog::ModelDownloadDialog(const QString& modelId, QWidget* parent
 {
     setWindowTitle(tr("下载识别模型"));
     const ModelInfo info = ModelManager::find(modelId);
-    auto* intro = new QLabel(tr("首次使用需要下载识别模型 %1（约 %2），只需下载一次。")
-                                 .arg(info.label, QLocale().formattedDataSize(info.approxSize)),
+    auto* intro = new QLabel(tr("正在下载识别模型 %1（约 %2），只需下载一次。\n%3")
+                                 .arg(info.label, QLocale().formattedDataSize(info.approxSize), info.description),
                              this);
     intro->setWordWrap(true);
     m_text = new QLabel(tr("正在连接…"), this);

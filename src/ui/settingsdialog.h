@@ -61,6 +61,7 @@ private:
     QLabel* m_keyStatus;
     class QFormLayout* m_translateForm;
     QComboBox* m_asrModel;
+    QLabel* m_asrDesc;
     QLabel* m_asrStatus;
     QPushButton* m_download;
     QCheckBox* m_vad;

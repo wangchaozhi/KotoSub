@@ -266,9 +266,14 @@ SettingsDialog::SettingsDialog(QWidget* parent)
 
     // 识别
     m_asrModel = new QComboBox(this);
-    for (const ModelInfo& m : ModelManager::models())
+    for (const ModelInfo& m : ModelManager::models()) {
         m_asrModel->addItem(m.label, m.id);
+        m_asrModel->setItemData(m_asrModel->count() - 1, m.description, Qt::ToolTipRole);
+    }
     m_asrModel->setCurrentIndex(m_asrModel->findData(Settings::asrModel()));
+    m_asrDesc = new QLabel(this);
+    m_asrDesc->setWordWrap(true);
+    m_asrDesc->setForegroundRole(QPalette::PlaceholderText);
     m_asrStatus = new QLabel(this);
     m_download = new QPushButton(tr("下载"), this);
     connect(m_download, &QPushButton::clicked, this, [this] {
@@ -276,6 +281,13 @@ SettingsDialog::SettingsDialog(QWidget* parent)
         refreshModelStatus();
     });
     connect(m_asrModel, &QComboBox::currentIndexChanged, this, &SettingsDialog::refreshModelStatus);
+    connect(m_asrModel, &QComboBox::activated, this, [this](int index) {
+        const QString id = m_asrModel->itemData(index).toString();
+        if (!id.isEmpty() && !ModelManager::isDownloaded(id)) {
+            ModelDownloadDialog(id, this).exec();
+            refreshModelStatus();
+        }
+    });
     auto* statusRow = new QHBoxLayout;
     statusRow->addWidget(m_asrStatus, 1);
     statusRow->addWidget(m_download);
@@ -285,6 +297,7 @@ SettingsDialog::SettingsDialog(QWidget* parent)
     auto* af = new QFormLayout(asrBox);
     af->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     af->addRow(tr("模型"), m_asrModel);
+    af->addRow(QString(), m_asrDesc);
     af->addRow(QString(), statusRow);
     af->addRow(QString(), m_vad);
 
@@ -515,8 +528,10 @@ void SettingsDialog::refreshDictStatus()
 void SettingsDialog::refreshModelStatus()
 {
     const QString id = m_asrModel->currentData().toString();
+    const ModelInfo info = ModelManager::find(id);
     const bool ok = ModelManager::isDownloaded(id);
-    m_asrStatus->setText(ok ? tr("已下载") : tr("未下载（约 %1）").arg(QLocale().formattedDataSize(ModelManager::find(id).approxSize)));
+    m_asrDesc->setText(info.description);
+    m_asrStatus->setText(ok ? tr("已下载") : tr("未下载（约 %1）").arg(QLocale().formattedDataSize(info.approxSize)));
     m_download->setVisible(!ok);
 }
 
